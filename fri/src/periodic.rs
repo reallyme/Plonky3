@@ -33,6 +33,7 @@ use p3_commit::{PeriodicColumns, PeriodicEvaluator, PeriodicLdeTable};
 use p3_dft::TwoAdicSubgroupDft;
 use p3_field::coset::TwoAdicMultiplicativeCoset;
 use p3_field::{ExtensionField, TwoAdicField};
+use p3_matrix::Matrix;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_util::log2_strict_usize;
 
@@ -120,34 +121,29 @@ impl<Dft> TwoAdicPeriodicEvaluator<Dft> {
         // So extended_height divides lde_len.
         let periodic_shift = lde_shift.exp_u64((lde_len / extended_height) as u64);
 
-        // Process each column: pad to max_period, then extrapolate
-        // Build the result in column-major order first, then transpose to row-major
-        let mut columns: Vec<Vec<F>> = Vec::with_capacity(num_cols);
-
-        for col in periodic_table.as_slice() {
-            let period = col.len();
-
-            // Pad column to max_period by repeating values
-            let padded: Vec<F> = if period == max_period {
-                col.clone()
-            } else {
-                (0..max_period).map(|i| col[i % period]).collect()
-            };
-
-            // Extrapolate to extended_height using DFT
-            let extended = dft.coset_lde(padded, log_blowup, periodic_shift);
-            columns.push(extended);
-        }
-
-        // Convert from column-major to row-major storage
-        let mut row_major_values = Vec::with_capacity(row_major_capacity);
-        for row_idx in 0..extended_height {
-            for col in &columns {
-                row_major_values.push(col[row_idx]);
+        // Pad every column to max_period by repeating its values and lay the
+        // columns out side by side, so one batched coset LDE extrapolates them
+        // all. Each column of a batch is transformed independently, so this
+        // equals extrapolating the columns one at a time.
+        let padded_capacity = max_period
+            .checked_mul(num_cols)
+            .expect("row-major periodic table capacity overflow");
+        let mut padded = Vec::with_capacity(padded_capacity);
+        for row in 0..max_period {
+            for col in periodic_table.as_slice() {
+                padded.push(col[row % col.len()]);
             }
         }
+        let extended = dft
+            .coset_lde_batch(
+                RowMajorMatrix::new(padded, num_cols),
+                log_blowup,
+                periodic_shift,
+            )
+            .to_row_major_matrix();
+        debug_assert_eq!(extended.values.len(), row_major_capacity);
 
-        PeriodicLdeTable::new(RowMajorMatrix::new(row_major_values, num_cols))
+        PeriodicLdeTable::new(extended)
     }
 }
 
@@ -287,6 +283,36 @@ mod tests {
         let trace = TwoAdicMultiplicativeCoset::new(F::ONE, 3).unwrap();
         let lde = TwoAdicMultiplicativeCoset::new(F::GENERATOR, 4).unwrap();
         (trace, lde)
+    }
+
+    #[test]
+    fn batched_lde_table_matches_extrapolating_each_column() {
+        let trace = TwoAdicMultiplicativeCoset::new(F::ONE, 4).unwrap();
+        let lde = TwoAdicMultiplicativeCoset::new(F::GENERATOR, 6).unwrap();
+        let columns: Vec<Vec<F>> = [1usize, 2, 4, 8, 8, 16]
+            .iter()
+            .enumerate()
+            .map(|(seed, &period)| {
+                (0..period)
+                    .map(|i| F::from_u64((seed * 31 + i * 7 + 3) as u64))
+                    .collect()
+            })
+            .collect();
+        let dft = Radix2Dit::default();
+        let table = TwoAdicPeriodicEvaluator::eval_on_lde_with_dft(&dft, &columns, &trace, &lde);
+
+        // The per-column extrapolation the batched build replaces.
+        let max_period = 16;
+        let blowup_bits = 2;
+        let extended_height = max_period << blowup_bits;
+        let shift = lde.shift().exp_u64((lde.size() / extended_height) as u64);
+        for (col_idx, col) in columns.iter().enumerate() {
+            let padded = (0..max_period).map(|i| col[i % col.len()]).collect();
+            let expected = dft.coset_lde(padded, blowup_bits, shift);
+            for (row, value) in expected.iter().enumerate() {
+                assert_eq!(table.get(row, col_idx), value, "row {row} column {col_idx}");
+            }
+        }
     }
 
     // Three values are not the evaluations of a polynomial over a two-adic subgroup.
