@@ -10,6 +10,7 @@ use p3_matrix::Matrix;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_matrix::secret::ZeroizingRowMajorMatrix;
 use p3_matrix::util::reverse_matrix_index_bits;
+use p3_maybe_rayon::prelude::*;
 use p3_util::{log2_strict_usize, reverse_bits_len};
 use thiserror::Error;
 
@@ -186,20 +187,29 @@ where
 
         let log_lde_height = log2_strict_usize(lde_height);
         let generator = F::two_adic_generator(log_lde_height);
-        for (&physical_index, output_row) in indices
-            .iter()
-            .zip(output.chunks_exact_mut(coefficients.width))
-        {
+        // The evaluation points are public: they follow the query indices.
+        let mut points = Vec::new();
+        points
+            .try_reserve_exact(indices.len())
+            .map_err(|_| SecretDftError::AllocationFailed)?;
+        for &physical_index in indices {
             let natural_index = reverse_bits_len(physical_index, log_lde_height);
             let exponent =
                 u64::try_from(natural_index).map_err(|_| SecretDftError::SizeOverflow)?;
-            let point = generator.exp_u64(exponent);
-            for coefficient_row in coefficients.row_slices().rev() {
-                for (value, coefficient) in output_row.iter_mut().zip(coefficient_row) {
-                    *value = *value * point + *coefficient;
-                }
-            }
+            points.push(generator.exp_u64(exponent));
         }
+        // Each queried row is an independent Horner evaluation of every
+        // column, so the rows are evaluated in parallel.
+        output
+            .par_chunks_exact_mut(coefficients.width)
+            .zip(points.par_iter())
+            .for_each(|(output_row, &point)| {
+                for coefficient_row in coefficients.row_slices().rev() {
+                    for (value, coefficient) in output_row.iter_mut().zip(coefficient_row) {
+                        *value = *value * point + *coefficient;
+                    }
+                }
+            });
 
         Ok(ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(
             output,
