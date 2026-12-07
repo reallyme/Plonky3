@@ -1321,6 +1321,7 @@ mod tests {
             .challenges
             .push(transcript.delegate_initial_fold(delegate_stub));
 
+        #[allow(clippy::needless_range_loop)]
         for round in 0..shape.n_rounds() {
             transcript.commitment(DIGEST);
             for &answer in &carried.ood_answers[round] {
@@ -1799,6 +1800,7 @@ mod tests {
             let mut transcript =
                 WhirProverTranscript::<Ch, F, EF>::new(&mut challenger, shape.clone());
             let _folded = transcript.delegate_initial_fold(delegate_stub);
+            #[allow(clippy::needless_range_loop)]
             for round in 0..shape.n_rounds() {
                 transcript.commitment(DIGEST);
                 for &answer in &carried.ood_answers[round] {
@@ -1874,6 +1876,7 @@ mod tests {
         let mut transcript =
             WhirVerifierTranscript::<Ch, F, EF>::new(&mut challenger, shape.clone());
         let _folded = transcript.delegate_initial_fold(delegate_stub);
+        #[allow(clippy::needless_range_loop)]
         for round in 0..shape.n_rounds() {
             transcript.commitment(DIGEST);
             for &answer in &carried.ood_answers[round] {

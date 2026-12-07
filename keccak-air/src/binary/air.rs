@@ -196,6 +196,8 @@ impl<AB: AirBuilder> Air<AB> for KeccakBinaryAir {
         // The round constant bit is the sum of the flags of the rounds whose constant has it set,
         // which is also 0 on an output row.
         let not_output = AB::Expr::ONE + output_flag;
+        // Rows are visited in y order, which fixes the constraint order.
+        #[allow(clippy::needless_range_loop)]
         for y in 0..5 {
             // Rho and pi are a permutation, so materialize only the row chi consumes now.
             let b_row: [[AB::Expr; 64]; 5] = array::from_fn(|x| {

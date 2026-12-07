@@ -200,9 +200,8 @@ mod tests {
         for y in 0..5 {
             for x in 0..5 {
                 let mut value = 0u64;
-                for limb in 0..U64_LIMBS {
-                    let limb_val = first_row.preimage[y][x][limb].as_canonical_u64();
-                    value |= limb_val << (limb * 16);
+                for (limb, cell) in first_row.preimage[y][x].iter().enumerate() {
+                    value |= cell.as_canonical_u64() << (limb * 16);
                 }
                 // Standard Keccak indexing: state[x + 5*y]
                 input[x + 5 * y] = value;
@@ -332,9 +331,8 @@ mod tests {
             let x = i_u64 % 5;
 
             let mut stored_value = 0u64;
-            for limb in 0..U64_LIMBS {
-                let limb_val = first_row.preimage[y][x][limb].as_canonical_u64();
-                stored_value |= limb_val << (limb * 16);
+            for (limb, cell) in first_row.preimage[y][x].iter().enumerate() {
+                stored_value |= cell.as_canonical_u64() << (limb * 16);
             }
 
             // input[i_u64] should be stored at preimage[y][x] where i_u64 = x + 5*y
@@ -391,9 +389,9 @@ mod tests {
             //     round  1: [0, 1, 0, …, 0]
             //     round 23: [0, 0, 0, …, 1]
             for (round, row) in rows.iter().enumerate().take(NUM_ROUNDS) {
-                for flag in 0..NUM_ROUNDS {
+                for (flag, value) in row.step_flags.iter().enumerate() {
                     let expected = if flag == round { Goldilocks::ONE } else { Goldilocks::ZERO };
-                    prop_assert_eq!(row.step_flags[flag], expected,
+                    prop_assert_eq!(*value, expected,
                         "step_flags[{}] wrong at round {}", flag, round);
                 }
             }

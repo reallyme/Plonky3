@@ -106,6 +106,7 @@ mod tests {
             coeffs[k] = BinaryField8::ONE;
             let evals = ntt.ntt_batch(RowMajorMatrix::new_col(coeffs));
 
+            #[allow(clippy::needless_range_loop)]
             for m in 0..1 << LOG_N {
                 // X_k(x) = prod_j W_j(x)^(bit j of k), with each W_j normalised to one at v_j.
                 let x = domain_point::<BinaryField8>(m);

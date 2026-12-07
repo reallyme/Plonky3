@@ -202,7 +202,7 @@ mod babybear_stir {
             );
 
             *proof.final_polynomial.last_mut().unwrap() += EF::ONE;
-            assert!(verify_stir(&config, &proof, &mut challenger.clone()).is_err());
+            assert!(verify_stir(&config, &proof, &mut { challenger }).is_err());
         }
     }
 
@@ -325,7 +325,7 @@ mod babybear_stir {
                     .as_mut()
                     .unwrap()
                     .row_evals[0][0] += EF::ONE;
-                assert!(verify_stir(&compact, &bad, &mut challenger.clone()).is_err());
+                assert!(verify_stir(&compact, &bad, &mut { challenger }).is_err());
             }
         }
     }
@@ -2633,7 +2633,7 @@ mod babybear_pcs {
                 .map(|(&d, width)| (d, RowMajorMatrix::<Val>::rand(&mut rng, d.size(), width)))
                 .collect();
 
-            let mut p_ch = challenger_template.clone();
+            let mut p_ch = challenger_template;
             let (commit_a, data_a) =
                 <MyPcs as Pcs<Challenge, Challenger>>::commit(&pcs, mats_a.iter().cloned())
                     .unwrap();

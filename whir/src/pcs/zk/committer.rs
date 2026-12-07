@@ -309,9 +309,9 @@ mod tests {
 
         let dft = MyDft::default();
         let codeword = code.encode_column(&dft, &message, &randomness);
-        for z in 0..code.domain_size {
+        for (z, value) in codeword.values.iter().enumerate().take(code.domain_size) {
             assert_eq!(
-                codeword.values[z],
+                *value,
                 code.evaluate_at(z, &message, &randomness),
                 "mismatch at position {z}",
             );

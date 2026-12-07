@@ -502,6 +502,7 @@ mod tests {
             let encoded =
                 domain.encode_batch(RowMajorMatrix::new(coefficients.clone(), 1), log_inv_rate);
 
+            #[allow(clippy::needless_range_loop)]
             for index in 0..encoded.height() {
                 let WhirQueryPoint::Multilinear(point) =
                     WhirDomain::<Poly64, Poly192>::query_point(&domain, 3 + log_inv_rate, 3, index)
@@ -558,6 +559,7 @@ mod tests {
         let domain: BinaryWhirDomain<BinaryField32> = BinaryWhirDomain::default();
         let encoded = domain.encode_batch(RowMajorMatrix::new(coefficients.clone(), 1), 2);
 
+        #[allow(clippy::needless_range_loop)]
         for index in 0..encoded.height() {
             let WhirQueryPoint::Multilinear(point) =
                 WhirDomain::<BinaryField32, BinaryField128>::query_point(&domain, 5, 3, index)

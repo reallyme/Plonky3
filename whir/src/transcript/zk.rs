@@ -2001,6 +2001,7 @@ mod tests {
             .challenges
             .push(transcript.delegate_initial_fold(delegate_stub));
 
+        #[allow(clippy::needless_range_loop)]
         for round in 0..shape.n_rounds() {
             // Two commitments open the round: the new oracle and its code-switch mask.
             transcript.oracle_commitment(DIGEST);
@@ -2617,6 +2618,7 @@ mod tests {
                 ZkWhirProverTranscript::<Ch, F, EF>::new(&mut challenger, shape.clone());
             let _alpha = transcript.initial_batching();
             let _folded = transcript.delegate_initial_fold(delegate_stub);
+            #[allow(clippy::needless_range_loop)]
             for round in 0..shape.n_rounds() {
                 transcript.oracle_commitment(DIGEST);
                 transcript.switch_mask_commitment(DIGEST);

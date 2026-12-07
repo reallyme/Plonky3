@@ -393,6 +393,7 @@ mod tests {
                     }
                 }
                 BlockRole::Table => {
+                    #[allow(clippy::needless_range_loop)]
                     for entry in 0..1 << fixture.table_variables {
                         assert_eq!(
                             numerator.as_slice()[offset + entry],
