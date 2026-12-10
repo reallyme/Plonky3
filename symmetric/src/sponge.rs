@@ -265,7 +265,7 @@ impl<T, const WIDTH: usize> zeroize::ZeroizeOnDrop for PaddingFreeSpongeState<T,
 impl<T, P, const WIDTH: usize, const RATE: usize, const OUT: usize>
     IncrementalCryptographicHasher<T, [T; OUT]> for PaddingFreeSponge<P, WIDTH, RATE, OUT>
 where
-    T: Default + Copy + zeroize::Zeroize,
+    T: Default + Copy + Send + zeroize::Zeroize,
     P: CryptographicPermutation<[T; WIDTH]>,
 {
     type State = PaddingFreeSpongeState<T, WIDTH>;

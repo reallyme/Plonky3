@@ -18,7 +18,10 @@ use crate::CryptographicHasher;
 /// step on success, error, and unwind paths.
 pub trait IncrementalCryptographicHasher<Item: Clone, Out>: CryptographicHasher<Item, Out> {
     /// Secret-bearing state retained between chunks.
-    type State: ZeroizeOnDrop;
+    ///
+    /// States are `Send` so a streaming Merkle tree can absorb its rows on
+    /// several threads.
+    type State: ZeroizeOnDrop + Send;
 
     /// Begin a new message.
     fn begin_hash(&self) -> Self::State;

@@ -116,8 +116,8 @@ impl<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
     IncrementalHidingMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + zeroize::Zeroize,
-    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
+    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
     C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
 {
     /// Absorb and then erase the next value matrix in commitment order.
@@ -225,8 +225,8 @@ impl<'a, F, W, H, C, M, const N: usize, const DIGEST_ELEMS: usize>
     for IncrementalHidingMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + zeroize::Zeroize,
-    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
+    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
     C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
     M: Matrix<F> + zeroize::Zeroize,
 {
@@ -370,7 +370,7 @@ where
     P::Value: Default + zeroize::Zeroize,
     PW: PackedValue,
     PW::Value: Copy + Default + Clone + zeroize::Zeroize,
-    H: IncrementalCryptographicHasher<P::Value, [PW::Value; DIGEST_ELEMS]>,
+    H: IncrementalCryptographicHasher<P::Value, [PW::Value; DIGEST_ELEMS]> + Sync,
     C: PseudoCompressionFunction<[PW::Value; DIGEST_ELEMS], N>,
     R: CryptoRng + SeedableRng + Send,
     StandardUniform: Distribution<P::Value>,

@@ -12,6 +12,7 @@ use p3_commit::{
 };
 use p3_field::PackedValue;
 use p3_matrix::{Dimensions, Matrix};
+use p3_maybe_rayon::prelude::*;
 use p3_symmetric::{
     CryptographicHasher, IncrementalCryptographicHasher, PseudoCompressionFunction,
 };
@@ -41,7 +42,7 @@ struct LeafGroup<State, W, const DIGEST_ELEMS: usize> {
 /// hash states erase themselves on every drop path.
 pub struct IncrementalMerkleTreeBuilder<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
 where
-    F: Clone + Send + Sync,
+    F: Clone + Send,
     W: Copy + Default,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
 {
@@ -60,7 +61,7 @@ where
 #[cfg(feature = "secret-memory")]
 pub struct IncrementalMerkleCommitment<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
 where
-    F: Clone + Send + Sync,
+    F: Clone + Send,
     W: Copy + Default,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
 {
@@ -73,8 +74,8 @@ impl<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
     IncrementalMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + zeroize::Zeroize,
-    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
+    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
     C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
 {
     fn try_new(
@@ -144,8 +145,8 @@ impl<'a, F, W, H, C, M, const N: usize, const DIGEST_ELEMS: usize>
     for IncrementalMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + zeroize::Zeroize,
-    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
+    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
     C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
     M: Matrix<F> + zeroize::Zeroize,
 {
@@ -212,8 +213,8 @@ impl<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
     IncrementalMerkleTreeBuilder<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync,
-    W: Copy + Default,
-    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]>,
+    W: Copy + Default + Send,
+    H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
     C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
 {
     /// Predeclare every matrix shape and initialize the per-row hash states.
@@ -353,18 +354,23 @@ where
             .states
             .as_mut()
             .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
-        for row_index in 0..expected.height {
-            let state = states
-                .get_mut(row_index)
-                .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
-            let row = matrix
-                .row(row_index)
-                .ok_or(MerkleTreeError::StreamedRowUnavailable {
-                    matrix: matrix_index,
-                    row: row_index,
-                })?;
-            self.hash.absorb(state, row);
-        }
+        // Each row has its own sponge state, so rows are absorbed in parallel.
+        let hash = self.hash;
+        states
+            .get_mut(..expected.height)
+            .ok_or(MerkleTreeError::MalformedAuthenticationData)?
+            .par_iter_mut()
+            .enumerate()
+            .try_for_each(|(row_index, state)| {
+                let row = matrix
+                    .row(row_index)
+                    .ok_or(MerkleTreeError::StreamedRowUnavailable {
+                        matrix: matrix_index,
+                        row: row_index,
+                    })?;
+                hash.absorb(state, row);
+                Ok::<(), MerkleTreeError>(())
+            })?;
 
         group.absorbed_matrices = group
             .absorbed_matrices
@@ -380,9 +386,10 @@ where
                 .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
             let padded_height = try_padded_len(group.height, N)?;
             let mut digests = try_default_digest_layer::<W, DIGEST_ELEMS>(padded_height)?;
-            for (digest, state) in digests.iter_mut().zip(states) {
-                *digest = self.hash.finalize_hash(state);
-            }
+            digests
+                .par_iter_mut()
+                .zip(states)
+                .for_each(|(digest, state)| *digest = hash.finalize_hash(state));
             group.digests = Some(digests);
         }
 
