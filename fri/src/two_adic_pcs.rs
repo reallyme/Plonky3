@@ -491,6 +491,11 @@ where
     }
 }
 
+/// Columns of a committed matrix rebuilt and reduced together when forming
+/// the FRI input. A multiple of every packing width.
+#[cfg(feature = "secret-memory")]
+const REDUCTION_COLUMN_BLOCK: usize = 64;
+
 /// Columns summed by one task when evaluating retained coefficients at an
 /// opening point.
 #[cfg(feature = "secret-memory")]
@@ -528,6 +533,53 @@ where
         )?;
         self.dft
             .recompute_coset_lde_secret(coefficients, self.fri.log_blowup)
+            .map_err(SecretFriCommitError::Dft)
+    }
+
+    /// Rebuild columns `columns` of one committed LDE under a zeroizing owner.
+    ///
+    /// Reductions that combine columns linearly can rebuild a wide matrix one
+    /// block of columns at a time, bounding the transient allocation by the
+    /// block rather than by the whole extended matrix.
+    fn recompute_lde_columns_secret(
+        &self,
+        prover_data: &SecretTwoAdicFriProverData<Val, InputMmcs>,
+        index: usize,
+        columns: core::ops::Range<usize>,
+    ) -> Result<SecretProverData<RowMajorMatrix<Val>>, SecretFriCommitError<InputMmcs::SecretError>>
+    {
+        if prover_data.log_blowup != self.fri.log_blowup {
+            return Err(SecretFriCommitError::RetainedBlowupMismatch);
+        }
+        let matrix_count = prover_data.coefficients.len();
+        let coefficients = prover_data.coefficients.get(index).ok_or(
+            SecretFriCommitError::MatrixIndexOutOfBounds {
+                index,
+                matrix_count,
+            },
+        )?;
+        let width = coefficients.width;
+        if width == 0
+            || columns.is_empty()
+            || columns.end > width
+            || !coefficients.values.len().is_multiple_of(width)
+        {
+            return Err(SecretMatrixError::InvalidShape.into());
+        }
+        let block_width = columns.len();
+        let block_len = (coefficients.values.len() / width)
+            .checked_mul(block_width)
+            .ok_or(SecretMatrixError::DimensionOverflow)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(block_len)
+            .map_err(|_| SecretFriCommitError::AllocationFailed)?;
+        for row in coefficients.values.chunks_exact(width) {
+            values.extend_from_slice(&row[columns.clone()]);
+        }
+        let block = SecretProverData::new(RowMajorMatrix::new(values, block_width));
+        self.dft
+            .recompute_coset_lde_secret(&block, self.fri.log_blowup)
             .map_err(SecretFriCommitError::Dft)
     }
 
@@ -2139,33 +2191,60 @@ where
         points: &[Challenge],
         openings: &[Vec<Challenge>],
     ) -> Result<(), PreparationError> {
-        if points.len() != openings.len() {
+        self.reduce_columns(matrix, 0, matrix.width(), points, openings)?;
+        self.finish_matrix(matrix.height(), matrix.width(), points.len())
+    }
+
+    /// Add columns `column_offset..column_offset + block.width()` of a matrix
+    /// of `full_width` columns to the reduced opening of its height.
+    ///
+    /// Column `c` at point `j` carries the alpha power `n + j * full_width +
+    /// c`, where `n` counts the columns already reduced at this height, which
+    /// is exactly its power when the whole matrix is reduced at once. Blocks
+    /// may arrive in any order; [`Self::finish_matrix`] completes the matrix.
+    /// `column_offset` must be a multiple of the packing width.
+    fn reduce_columns(
+        &mut self,
+        block: RowMajorMatrixView<'_, Val>,
+        column_offset: usize,
+        full_width: usize,
+        points: &[Challenge],
+        openings: &[Vec<Challenge>],
+    ) -> Result<(), PreparationError> {
+        if points.len() != openings.len()
+            || !column_offset.is_multiple_of(Val::Packing::WIDTH)
+            || column_offset
+                .checked_add(block.width())
+                .is_none_or(|end| end > full_width)
+        {
             return Err(FriProverError::OpeningRequestShapeMismatch.into());
         }
-        let _guard = debug_span!("reduce matrix quotient", dims = %matrix.dimensions()).entered();
-        let log_height = log2_strict_usize(matrix.height());
+        let _guard = debug_span!("reduce matrix quotient", dims = %block.dimensions()).entered();
+        let log_height = log2_strict_usize(block.height());
         let reduced_opening_slot = self
             .reduced_openings
             .get_mut(log_height)
             .ok_or(FriProverError::OpeningHeightUnsupported)?;
         if reduced_opening_slot.is_none() {
-            *reduced_opening_slot = Some((self.make_reduced)(matrix.height())?);
+            *reduced_opening_slot = Some((self.make_reduced)(block.height())?);
         }
         let reduced_opening_for_log_height = reduced_opening_slot
             .as_mut()
             .ok_or(FriProverError::OpeningRequestShapeMismatch)?;
-        if reduced_opening_for_log_height.len() != matrix.height() {
+        if reduced_opening_for_log_height.len() != block.height() {
             return Err(FriProverError::OpeningRequestShapeMismatch.into());
         }
-        let num_reduced_at_height = self
+        let reduced_before = *self
             .num_reduced
-            .get_mut(log_height)
+            .get(log_height)
             .ok_or(FriProverError::OpeningHeightUnsupported)?;
 
-        let first_alpha_exponent = u64::try_from(*num_reduced_at_height)
-            .map_err(|_| FriProverError::OpeningBatchWidthOverflow)?;
+        let first_alpha_exponent = reduced_before
+            .checked_add(column_offset)
+            .and_then(|exponent| u64::try_from(exponent).ok())
+            .ok_or(FriProverError::OpeningBatchWidthOverflow)?;
         let first_alpha_pow_offset = self.alpha.exp_u64(first_alpha_exponent);
-        let packed_width = matrix.width().div_ceil(Val::Packing::WIDTH);
+        let packed_width = block.width().div_ceil(Val::Packing::WIDTH);
         let offset_alpha_powers = self
             .packed_alpha_powers
             .get(..packed_width)
@@ -2174,17 +2253,26 @@ where
             .map(|&power| power * first_alpha_pow_offset)
             .collect_vec();
 
+        let column_end = column_offset
+            .checked_add(block.width())
+            .ok_or(FriProverError::OpeningBatchWidthOverflow)?;
         let mut point_reductions = Vec::with_capacity(points.len());
         for (point_index, (&point, opened_values)) in points.iter().zip(openings).enumerate() {
-            let alpha_exponent = u64::try_from(*num_reduced_at_height)
-                .map_err(|_| FriProverError::OpeningBatchWidthOverflow)?;
-            let alpha_pow_offset = self.alpha.exp_u64(alpha_exponent);
-            let reduced_opening: Challenge =
-                dot_product(self.alpha.powers(), opened_values.iter().copied());
-            let weighted_opening = alpha_pow_offset * reduced_opening;
             let point_offset = point_index
-                .checked_mul(matrix.width())
+                .checked_mul(full_width)
                 .ok_or(FriProverError::OpeningBatchWidthOverflow)?;
+            let alpha_exponent = reduced_before
+                .checked_add(point_offset)
+                .and_then(|exponent| exponent.checked_add(column_offset))
+                .and_then(|exponent| u64::try_from(exponent).ok())
+                .ok_or(FriProverError::OpeningBatchWidthOverflow)?;
+            let alpha_pow_offset = self.alpha.exp_u64(alpha_exponent);
+            let block_openings = opened_values
+                .get(column_offset..column_end)
+                .ok_or(FriProverError::OpeningRequestShapeMismatch)?;
+            let reduced_opening: Challenge =
+                dot_product(self.alpha.powers(), block_openings.iter().copied());
+            let weighted_opening = alpha_pow_offset * reduced_opening;
             let point_exponent = u64::try_from(point_offset)
                 .map_err(|_| FriProverError::OpeningBatchWidthOverflow)?;
             let rescale = self.alpha.exp_u64(point_exponent);
@@ -2192,17 +2280,14 @@ where
                 .inverse_denominators
                 .get(&point)
                 .ok_or(FriProverError::OpeningDenominatorTableMismatch)?;
-            if denominators.len() < matrix.height() {
+            if denominators.len() < block.height() {
                 return Err(FriProverError::OpeningDenominatorTableMismatch.into());
             }
-            *num_reduced_at_height = num_reduced_at_height
-                .checked_add(matrix.width())
-                .ok_or(FriProverError::OpeningBatchWidthOverflow)?;
             point_reductions.push((weighted_opening, rescale, denominators.as_slice()));
         }
 
         debug_span!("compress and reduce mat").in_scope(|| {
-            matrix
+            block
                 .rowwise_packed_dot_product::<Challenge>(&offset_alpha_powers)
                 .zip(reduced_opening_for_log_height.values_mut().par_iter_mut())
                 .enumerate()
@@ -2224,6 +2309,25 @@ where
                     }
                 });
         });
+        Ok(())
+    }
+
+    /// Count a matrix of `full_width` columns opened at `point_count` points
+    /// as reduced, once all its columns have been added.
+    fn finish_matrix(
+        &mut self,
+        height: usize,
+        full_width: usize,
+        point_count: usize,
+    ) -> Result<(), PreparationError> {
+        let num_reduced_at_height = self
+            .num_reduced
+            .get_mut(log2_strict_usize(height))
+            .ok_or(FriProverError::OpeningHeightUnsupported)?;
+        *num_reduced_at_height = full_width
+            .checked_mul(point_count)
+            .and_then(|added| num_reduced_at_height.checked_add(added))
+            .ok_or(FriProverError::OpeningBatchWidthOverflow)?;
         Ok(())
     }
 
@@ -2786,9 +2890,38 @@ where
                         for (matrix_index, (points, openings)) in
                             request.points.iter().zip(openings_for_round).enumerate()
                         {
-                            let matrix = self
-                                .recompute_lde_matrix_secret(&*request.prover_data, matrix_index)?;
-                            reduction.reduce_matrix(matrix.as_view(), points, openings)?;
+                            // The reduction is linear in the columns, so a wide
+                            // matrix is rebuilt and reduced one block of
+                            // columns at a time.
+                            let prover_data = &*request.prover_data;
+                            let coefficients = prover_data
+                                .coefficients
+                                .get(matrix_index)
+                                .ok_or(FriProverError::OpeningRequestShapeMismatch)?;
+                            let width = coefficients.width;
+                            let height = coefficients
+                                .height()
+                                .checked_shl(
+                                    u32::try_from(self.fri.log_blowup)
+                                        .map_err(|_| SecretMatrixError::DimensionOverflow)?,
+                                )
+                                .ok_or(SecretMatrixError::DimensionOverflow)?;
+                            for start in (0..width).step_by(REDUCTION_COLUMN_BLOCK) {
+                                let end = start.saturating_add(REDUCTION_COLUMN_BLOCK).min(width);
+                                let block = self.recompute_lde_columns_secret(
+                                    prover_data,
+                                    matrix_index,
+                                    start..end,
+                                )?;
+                                reduction.reduce_columns(
+                                    block.as_view(),
+                                    start,
+                                    width,
+                                    points,
+                                    openings,
+                                )?;
+                            }
+                            reduction.finish_matrix(height, width, points.len())?;
                         }
                     }
                 }
@@ -3365,7 +3498,7 @@ mod tests {
     use p3_dft::Radix2Bowers;
     use p3_dft::Radix2Dit;
     use p3_field::extension::BinomialExtensionField;
-    use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing};
+    use p3_field::{Field, PrimeCharacteristicRing};
     use p3_goldilocks::Goldilocks;
     use p3_matrix::dense::RowMajorMatrixView;
     #[cfg(feature = "secret-memory")]
@@ -3862,6 +3995,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn column_block_reduction_matches_whole_matrix_reduction() {
+        // A matrix spanning several blocks and a partial one, opened at two
+        // points, followed by a second matrix whose alpha powers continue.
+        const HEIGHT: usize = 16;
+        const WIDTH: usize = 2 * 64 + 9;
+        const BLOCK: usize = 64;
+        let mut rng = SmallRng::seed_from_u64(0x4252_4544_5543_4521);
+        let alpha: EF = rng.sample(StandardUniform);
+        let points: [EF; 2] = [rng.sample(StandardUniform), rng.sample(StandardUniform)];
+        let mut denominators = LinearMap::new();
+        for point in points {
+            let column = (0..HEIGHT)
+                .map(|_| rng.sample(StandardUniform))
+                .collect_vec();
+            denominators.insert(point, column);
+        }
+        let first = RowMajorMatrix::<F>::rand(&mut rng, HEIGHT, WIDTH);
+        let second = RowMajorMatrix::<F>::rand(&mut rng, HEIGHT, 5);
+        let openings = |width: usize, rng: &mut SmallRng| {
+            points
+                .iter()
+                .map(|_| {
+                    (0..width)
+                        .map(|_| rng.sample(StandardUniform))
+                        .collect_vec()
+                })
+                .collect_vec()
+        };
+        let first_openings = openings(WIDTH, &mut rng);
+        let second_openings = openings(5, &mut rng);
+        let make = |height: usize| Ok::<_, FriProverError>(vec![EF::ZERO; height]);
+
+        let mut whole = OpeningReductionState::<F, EF, Vec<EF>, FriProverError, _>::new(
+            alpha,
+            WIDTH,
+            &denominators,
+            make,
+        )
+        .unwrap();
+        whole
+            .reduce_matrix(first.as_view(), &points, &first_openings)
+            .unwrap();
+        whole
+            .reduce_matrix(second.as_view(), &points, &second_openings)
+            .unwrap();
+
+        let mut blocked = OpeningReductionState::<F, EF, Vec<EF>, FriProverError, _>::new(
+            alpha,
+            WIDTH,
+            &denominators,
+            make,
+        )
+        .unwrap();
+        // Blocks out of order give the same sum.
+        for start in [BLOCK, 0, 2 * BLOCK] {
+            let end = (start + BLOCK).min(WIDTH);
+            let block = RowMajorMatrix::new(
+                first
+                    .row_slices()
+                    .flat_map(|row| row[start..end].to_vec())
+                    .collect_vec(),
+                end - start,
+            );
+            blocked
+                .reduce_columns(block.as_view(), start, WIDTH, &points, &first_openings)
+                .unwrap();
+        }
+        blocked.finish_matrix(HEIGHT, WIDTH, points.len()).unwrap();
+        blocked
+            .reduce_matrix(second.as_view(), &points, &second_openings)
+            .unwrap();
+
+        assert_eq!(whole.finish(), blocked.finish());
+
+        // A block that does not start on a packing boundary is refused.
+        let mut misaligned = OpeningReductionState::<F, EF, Vec<EF>, FriProverError, _>::new(
+            alpha,
+            WIDTH,
+            &denominators,
+            make,
+        )
+        .unwrap();
+        let block = RowMajorMatrix::<F>::rand(&mut rng, HEIGHT, 3);
+        if <F as Field>::Packing::WIDTH > 1 {
+            assert!(
+                misaligned
+                    .reduce_columns(block.as_view(), 1, WIDTH, &points, &first_openings)
+                    .is_err()
+            );
+        }
+    }
+
     #[cfg(feature = "secret-memory")]
     #[test]
     fn guarded_coefficient_opening_matches_interpolation_across_column_blocks() {
@@ -3891,7 +4117,9 @@ mod tests {
 
         for seed in [3_usize, 11, 97] {
             let point =
-                EF::from_basis_coefficients_fn(|index| F::from_usize(seed * (index + 1) + 1));
+                <EF as p3_field::BasedVectorSpace<F>>::from_basis_coefficients_fn(|index| {
+                    F::from_usize(seed * (index + 1) + 1)
+                });
             let expected = matrix.interpolate_coset(domain.shift(), point);
             let actual =
                 SecretCommitPcs::evaluate_coefficients_at_point_secret(coefficients, point)
