@@ -491,6 +491,11 @@ where
     }
 }
 
+/// Columns summed by one task when evaluating retained coefficients at an
+/// opening point.
+#[cfg(feature = "secret-memory")]
+const EVALUATION_COLUMN_BLOCK: usize = 64;
+
 #[cfg(feature = "secret-memory")]
 impl<Val, Dft, InputMmcs, FriMmcs> TwoAdicFriPcs<Val, Dft, InputMmcs, FriMmcs>
 where
@@ -752,14 +757,30 @@ where
         let mut accumulators = SecretProverData::new(accumulator_values);
         let evaluation_point = point * Val::GENERATOR.inverse();
 
-        for row_index in (0..height).rev() {
-            let row = coefficients
-                .row_slice(row_index)
-                .ok_or(SecretMatrixError::InvalidShape)?;
-            for (accumulator, coefficient) in accumulators.iter_mut().zip(row.iter()) {
-                *accumulator = *accumulator * evaluation_point + *coefficient;
-            }
-        }
+        // The powers of the disclosed point are public. Each column is then
+        // `sum_i c_i * x^i`, a base-by-extension product per coefficient
+        // rather than an extension product per Horner step, and blocks of
+        // columns are summed in parallel.
+        let mut powers = Vec::new();
+        powers
+            .try_reserve_exact(height)
+            .map_err(|_| SecretMatrixError::AllocationFailed)?;
+        powers.extend(evaluation_point.powers().take(height));
+        let rows = coefficients.values.chunks_exact(width);
+        accumulators
+            .par_chunks_mut(EVALUATION_COLUMN_BLOCK)
+            .enumerate()
+            .for_each(|(block, block_accumulators)| {
+                let start = block * EVALUATION_COLUMN_BLOCK;
+                let end = start + block_accumulators.len();
+                for (row, &power) in rows.clone().zip(&powers) {
+                    for (accumulator, &coefficient) in
+                        block_accumulators.iter_mut().zip(&row[start..end])
+                    {
+                        *accumulator += power * coefficient;
+                    }
+                }
+            });
 
         let mut disclosed = Vec::new();
         disclosed
@@ -3344,7 +3365,7 @@ mod tests {
     use p3_dft::Radix2Bowers;
     use p3_dft::Radix2Dit;
     use p3_field::extension::BinomialExtensionField;
-    use p3_field::{Field, PrimeCharacteristicRing};
+    use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing};
     use p3_goldilocks::Goldilocks;
     use p3_matrix::dense::RowMajorMatrixView;
     #[cfg(feature = "secret-memory")]
@@ -3833,6 +3854,44 @@ mod tests {
 
         for point_value in [31_u16, 127_u16, 1021_u16] {
             let point = EF::from(F::from_u16(point_value));
+            let expected = matrix.interpolate_coset(domain.shift(), point);
+            let actual =
+                SecretCommitPcs::evaluate_coefficients_at_point_secret(coefficients, point)
+                    .expect("valid retained coefficients must evaluate");
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[cfg(feature = "secret-memory")]
+    #[test]
+    fn guarded_coefficient_opening_matches_interpolation_across_column_blocks() {
+        // Two full column blocks and a partial one, at extension-field points.
+        const DOMAIN_SIZE: usize = 16;
+        const WIDTH: usize = 2 * EVALUATION_COLUMN_BLOCK + 5;
+
+        let pcs = make_secret_commit_pcs();
+        let domain =
+            <SecretCommitPcs as Pcs<EF, Challenger>>::natural_domain_for_degree(&pcs, DOMAIN_SIZE);
+        let matrix = RowMajorMatrix::new(
+            (0..DOMAIN_SIZE * WIDTH)
+                .map(|value| F::from_usize(value.wrapping_mul(2_654_435_761) % 2_013_265_921))
+                .collect_vec(),
+            WIDTH,
+        );
+        let (_, guarded_data) =
+            <SecretCommitPcs as SecretPcsCommitter<EF, Challenger>>::commit_secret(
+                &pcs,
+                vec![(domain, SecretProverData::new(matrix.clone()))],
+            )
+            .expect("valid guarded commitment must succeed");
+        let coefficients = guarded_data
+            .coefficients
+            .first()
+            .expect("test commitment must retain one coefficient matrix");
+
+        for seed in [3_usize, 11, 97] {
+            let point =
+                EF::from_basis_coefficients_fn(|index| F::from_usize(seed * (index + 1) + 1));
             let expected = matrix.interpolate_coset(domain.shift(), point);
             let actual =
                 SecretCommitPcs::evaluate_coefficients_at_point_secret(coefficients, point)
