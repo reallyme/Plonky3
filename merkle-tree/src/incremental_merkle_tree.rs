@@ -253,9 +253,12 @@ where
             states
                 .try_reserve_exact(height)
                 .map_err(|_| MerkleTreeError::SecretAllocationFailed)?;
-            for _ in 0..height {
-                states.push(hash.begin_hash());
-            }
+            // Row states are independent, so they are started in parallel
+            // into the capacity reserved above.
+            #[cfg(feature = "parallel")]
+            states.par_extend((0..height).into_par_iter().map(|_| hash.begin_hash()));
+            #[cfg(not(feature = "parallel"))]
+            states.extend((0..height).map(|_| hash.begin_hash()));
             groups.push(LeafGroup {
                 height,
                 expected_matrices,
