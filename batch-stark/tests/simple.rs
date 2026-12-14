@@ -37,8 +37,9 @@ use p3_batch_stark::{
 };
 #[cfg(feature = "secret-memory")]
 use p3_batch_stark::{
-    GuardedStarkInstance, SecretBatchProvingError, SecretBatchProvingObserver,
-    SecretBatchProvingPhase, prove_batch_secret, prove_batch_secret_with_observer,
+    GuardedStarkInstance, PreparedBatch, PreparedBatchError, SecretBatchProvingError,
+    SecretBatchProvingObserver, SecretBatchProvingPhase, prove_batch_secret,
+    prove_batch_secret_prepared, prove_batch_secret_with_observer, verify_batch_prepared,
 };
 use p3_challenger::testing::pow_difficulties;
 #[cfg(feature = "secret-memory")]
@@ -1759,6 +1760,163 @@ fn guarded_batch_prover_composes_preprocessing_and_lookup_permutations() {
         &prover_data.common,
     )
     .expect("the ordinary verifier must accept the guarded lookup proof");
+}
+
+#[cfg(feature = "secret-memory")]
+#[test]
+fn prepared_batch_proves_and_verifies_as_the_unprepared_path_does() {
+    const LOG_HEIGHT: usize = 5;
+    const REPETITIONS: usize = 2;
+    const SEED: u64 = 0x5052_4550_4152_4544;
+
+    let config = make_secret_config(SEED);
+    let airs = vec![
+        DemoAirWithLookups::MulLookups(MulAirLookups::new(
+            MulAir { reps: REPETITIONS },
+            false,
+            true,
+            vec!["MulFib".to_string(), "MulFib".to_string()],
+        )),
+        DemoAirWithLookups::FibLookups(FibAirLookups::new(
+            FibonacciAir {
+                log_height: LOG_HEIGHT,
+                tamper_index: None,
+            },
+            true,
+            None,
+        )),
+    ];
+    let extended_bits = LOG_HEIGHT + config.is_zk();
+    let prepared = PreparedBatch::new(&config, airs, &[extended_bits, extended_bits])
+        .expect("valid AIRs and degrees must prepare");
+
+    let trace_height = 1_usize << LOG_HEIGHT;
+    let public_values = vec![
+        vec![],
+        vec![
+            Val::from_u64(0),
+            Val::from_u64(1),
+            Val::from_u64(fib_n(trace_height)),
+        ],
+    ];
+    fn guarded<'a>(
+        airs: &'a [DemoAirWithLookups],
+        trace_height: usize,
+        fibonacci_public_values: &[Val],
+    ) -> Vec<GuardedStarkInstance<'a, SecretConfig, DemoAirWithLookups>> {
+        vec![
+            GuardedStarkInstance {
+                air: &airs[0],
+                trace: SecretProverData::new(mul_trace::<Val>(trace_height, REPETITIONS)),
+                public_values: vec![],
+            },
+            GuardedStarkInstance {
+                air: &airs[1],
+                trace: SecretProverData::new(fib_trace::<Val>(0, 1, trace_height)),
+                public_values: fibonacci_public_values.to_vec(),
+            },
+        ]
+    }
+    let instances = |airs| guarded(airs, trace_height, &public_values[1]);
+
+    // The prepared prover sizes the quotient from the preparation.
+    let proof = prove_batch_secret_prepared(&config, instances(prepared.airs()), &prepared)
+        .expect("valid prepared batch must prove");
+    verify_batch_prepared(&config, &prepared, &proof, &public_values)
+        .expect("the prepared verifier must accept an honest proof");
+    verify_batch(
+        &config,
+        prepared.airs(),
+        &proof,
+        &public_values,
+        prepared.common(),
+    )
+    .expect("the unprepared verifier must accept the same proof");
+
+    // AIRs other than the prepared ones are sized by symbolic evaluation.
+    let copies = prepared.airs().to_vec();
+    let fallback = prove_batch_secret_prepared(&config, instances(&copies), &prepared)
+        .expect("equal AIRs at other addresses must still prove");
+    verify_batch_prepared(&config, &prepared, &fallback, &public_values)
+        .expect("the fallback proof must verify");
+
+    // Both verifiers refuse a statement the proof does not prove.
+    let mut wrong = public_values.clone();
+    wrong[1][2] += Val::ONE;
+    assert!(verify_batch_prepared(&config, &prepared, &proof, &wrong).is_err());
+    assert!(verify_batch(&config, prepared.airs(), &proof, &wrong, prepared.common()).is_err());
+
+    // A proof claiming another trace degree is not sized from the preparation
+    // and is refused by both verifiers.
+    let mut bytes = postcard::to_allocvec(&proof).expect("proof must serialize");
+    let mut reshaped: BatchProof<SecretConfig> =
+        postcard::from_bytes(&bytes).expect("proof must deserialize");
+    reshaped.degree_bits[1] += 1;
+    assert!(verify_batch_prepared(&config, &prepared, &reshaped, &public_values).is_err());
+    assert!(
+        verify_batch(
+            &config,
+            prepared.airs(),
+            &reshaped,
+            &public_values,
+            prepared.common()
+        )
+        .is_err()
+    );
+
+    // A flipped byte in the opening proof is refused by both verifiers.
+    let last = bytes.len() - 1;
+    bytes[last / 2] ^= 1;
+    if let Ok(tampered) = postcard::from_bytes::<BatchProof<SecretConfig>>(&bytes) {
+        assert!(verify_batch_prepared(&config, &prepared, &tampered, &public_values).is_err());
+        assert!(
+            verify_batch(
+                &config,
+                prepared.airs(),
+                &tampered,
+                &public_values,
+                prepared.common()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(feature = "secret-memory")]
+#[test]
+fn prepared_batch_refuses_inconsistent_degrees() {
+    let config = make_secret_config(0x4445_4752_4545_5300);
+    let air = || {
+        DemoAirWithLookups::FibLookups(FibAirLookups::new(
+            FibonacciAir {
+                log_height: 3,
+                tamper_index: None,
+            },
+            false,
+            None,
+        ))
+    };
+
+    assert!(matches!(
+        PreparedBatch::new(&config, vec![air()], &[]),
+        Err(PreparedBatchError::DegreeCount {
+            airs: 1,
+            degrees: 0
+        })
+    ));
+    assert!(matches!(
+        PreparedBatch::new(&config, vec![air()], &[usize::BITS as usize]),
+        Err(PreparedBatchError::DegreeBits { air: 0, .. })
+    ));
+    if config.is_zk() > 0 {
+        assert!(matches!(
+            PreparedBatch::new(&config, vec![air()], &[0]),
+            Err(PreparedBatchError::DegreeBits {
+                air: 0,
+                degree_bits: 0
+            })
+        ));
+    }
 }
 
 /// Showcases `p3-security`: prove a real batch sharing a LogUp bus, then
@@ -5816,6 +5974,35 @@ fn prover_rejects_an_undeclared_next_row_read() {
             trace: NextRowTrace::Main,
             column: 1,
         })
+    ));
+}
+
+#[test]
+fn prepared_batch_rejects_an_undeclared_next_row_read() {
+    let config = make_config(0);
+    let extended_bits = log2_strict_usize(counter_trace().height()) + config.is_zk();
+
+    // Instance 1 declares no next-row column, yet its transition reads column 1.
+    let airs = vec![
+        CounterAir {
+            declared_next: vec![1],
+        },
+        CounterAir {
+            declared_next: vec![],
+        },
+    ];
+
+    // Invariant: preparation names the instance and the read, as the prover would.
+    let result = p3_batch_stark::PreparedBatch::new(&config, airs, &[extended_bits, extended_bits]);
+    assert!(matches!(
+        result,
+        Err(p3_batch_stark::PreparedBatchError::Proving(
+            ProvingError::UndeclaredNextRowRead {
+                air: Some(1),
+                trace: NextRowTrace::Main,
+                column: 1,
+            }
+        ))
     ));
 }
 

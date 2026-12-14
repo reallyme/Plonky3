@@ -13,6 +13,7 @@ pub mod common;
 pub mod config;
 pub mod error;
 pub mod folder;
+mod prepared;
 pub mod proof;
 pub mod prover;
 pub mod security;
@@ -28,16 +29,18 @@ pub use config::{
 };
 pub use error::BatchVerificationError;
 pub use p3_uni_stark::{OpenedValues, ProvingError, VerificationError};
+pub use prepared::{PreparedBatch, PreparedBatchError};
 pub use proof::{BatchCommitments, BatchOpenedValues, BatchProof};
 #[cfg(feature = "secret-memory")]
 pub use prover::{
     GuardedStarkInstance, SecretBatchProvingError, SecretBatchProvingObserver,
     SecretBatchProvingPhase, SecretBatchProvingResult, SecretQuotientChunkAuditStatus,
-    prove_batch_guarded_inputs, prove_batch_secret, prove_batch_secret_with_observer,
+    prove_batch_guarded_inputs, prove_batch_secret, prove_batch_secret_prepared,
+    prove_batch_secret_with_observer,
 };
 pub use prover::{StarkInstance, prove_batch};
 pub use security::num_batched_openings;
 pub use transcript::{
     BatchProverTranscript, BatchShape, BatchTranscriptFailure, BatchVerifierTranscript,
 };
-pub use verifier::{VerifierData, verify_batch};
+pub use verifier::{VerifierData, verify_batch, verify_batch_prepared};

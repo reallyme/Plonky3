@@ -52,6 +52,8 @@ use crate::config::{
     Challenge, Commitment, Domain, PcsProverError, StarkGenericConfig as SGC, Val,
 };
 use crate::folder::ProverConstraintFolderWithLookups;
+#[cfg(feature = "secret-memory")]
+use crate::prepared::{PreparedBatch, QuotientShape, prepared_log_num_quotient_chunks};
 use crate::proof::{BatchCommitments, BatchOpenedValues, BatchProof, OpenedValuesWithLookups};
 #[cfg(feature = "secret-memory")]
 use crate::symbolic::get_log_num_quotient_chunks_for_domain;
@@ -1036,6 +1038,94 @@ where
         + SecretUnivariateStarkPcsEvaluator<SC::Challenge, SC::Challenger>,
     SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
 {
+    prove_batch_secret_with_shapes(config, instances, prover_data, None, observer)
+}
+
+/// Generate a guarded batch-STARK proof of a [`PreparedBatch`]'s AIRs.
+///
+/// This is [`prove_batch_secret`] with the prepared batch data, except that
+/// each AIR's quotient sizing comes from the preparation instead of being
+/// derived again by symbolic evaluation. An instance whose AIR is not the
+/// prepared AIR at its position, or whose trace height differs from the
+/// prepared one, is sized by symbolic evaluation as before.
+#[cfg(feature = "secret-memory")]
+#[instrument(skip_all)]
+pub fn prove_batch_secret_prepared<
+    SC,
+    #[cfg(debug_assertions)] A: for<'a> Air<DebugConstraintBuilder<'a, Val<SC>, SC::Challenge>>
+        + Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
+        + Clone,
+    #[cfg(not(debug_assertions))] A: for<'a> Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
+        + Clone,
+>(
+    config: &SC,
+    instances: Vec<GuardedStarkInstance<'_, SC, A>>,
+    prepared: &PreparedBatch<SC, A>,
+) -> SecretBatchProvingResult<SC>
+where
+    SC: SGC,
+    Val<SC>: PrimeField64 + Zeroize,
+    SC::Challenge: Zeroize,
+    PackedVal<SC>: Zeroize,
+    PackedChallenge<SC>: Zeroize,
+    SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+    Domain<SC>: Clone,
+    SC::Pcs: SecretDetachedPcsCommitter<SC::Challenge, SC::Challenger>
+        + SecretPcsMixedOpener<SC::Challenge, SC::Challenger>
+        + SecretUnivariateStarkPcsCommitter<SC::Challenge, SC::Challenger>
+        + SecretUnivariateStarkPcsEvaluator<SC::Challenge, SC::Challenger>,
+    SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
+{
+    // Prepared sizing applies only to the very AIRs it was derived from.
+    let same_airs = instances.len() == prepared.airs().len()
+        && instances
+            .iter()
+            .zip(prepared.airs())
+            .all(|(instance, air)| core::ptr::eq(instance.air, air));
+    let shapes = same_airs.then(|| prepared.shapes());
+    let mut observer = NoopSecretBatchProvingObserver;
+    prove_batch_secret_with_shapes(
+        config,
+        instances,
+        prepared.prover_data(),
+        shapes,
+        &mut observer,
+    )
+}
+
+#[cfg(feature = "secret-memory")]
+fn prove_batch_secret_with_shapes<
+    SC,
+    #[cfg(debug_assertions)] A: for<'a> Air<DebugConstraintBuilder<'a, Val<SC>, SC::Challenge>>
+        + Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
+        + Clone,
+    #[cfg(not(debug_assertions))] A: for<'a> Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<ProverConstraintFolderWithLookups<'a, SC>>
+        + Clone,
+>(
+    config: &SC,
+    instances: Vec<GuardedStarkInstance<'_, SC, A>>,
+    prover_data: &ProverData<SC>,
+    shapes: Option<&[QuotientShape]>,
+    observer: &mut impl SecretBatchProvingObserver,
+) -> SecretBatchProvingResult<SC>
+where
+    SC: SGC,
+    Val<SC>: PrimeField64 + Zeroize,
+    SC::Challenge: Zeroize,
+    PackedVal<SC>: Zeroize,
+    PackedChallenge<SC>: Zeroize,
+    SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+    Domain<SC>: Clone,
+    SC::Pcs: SecretDetachedPcsCommitter<SC::Challenge, SC::Challenger>
+        + SecretPcsMixedOpener<SC::Challenge, SC::Challenger>
+        + SecretUnivariateStarkPcsCommitter<SC::Challenge, SC::Challenger>
+        + SecretUnivariateStarkPcsEvaluator<SC::Challenge, SC::Challenger>,
+    SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
+{
     type Error<Config> = SecretBatchProvingError<
         <<Config as SGC>::Pcs as SecretPcsCommitter<
             <Config as SGC>::Challenge,
@@ -1231,14 +1321,21 @@ where
             num_periodic_columns: airs[index].num_periodic_columns(),
             ..Default::default()
         };
-        let log_chunks = get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
-            airs[index],
-            layout,
-            trace_domains[index],
-            all_lookups[index],
-            is_zk,
-            &lookup_gadget,
-        );
+        // A prepared batch already derived this AIR's sizing for this height.
+        let base_degree_bits = log_extended_degrees[index]
+            .checked_sub(is_zk)
+            .ok_or(Error::<SC>::DimensionOverflow)?;
+        let log_chunks = prepared_log_num_quotient_chunks(shapes, index, base_degree_bits)
+            .unwrap_or_else(|| {
+                get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
+                    airs[index],
+                    layout,
+                    trace_domains[index],
+                    all_lookups[index],
+                    is_zk,
+                    &lookup_gadget,
+                )
+            });
         let chunk_log = log_chunks
             .checked_add(is_zk)
             .ok_or(Error::<SC>::DimensionOverflow)?;

@@ -28,6 +28,7 @@ use crate::common::CommonData;
 use crate::config::{Challenge, Commitment, Domain, PcsError, StarkGenericConfig as SGC, Val};
 use crate::error::BatchVerificationError;
 use crate::folder::VerifierConstraintFolderWithLookups;
+use crate::prepared::{PreparedBatch, QuotientShape, prepared_log_num_quotient_chunks};
 use crate::proof::{BatchCommitments, BatchOpenedValues, BatchProof};
 use crate::symbolic::evaluate_constraints;
 use crate::transcript::{BatchShape, BatchVerifierTranscript};
@@ -479,6 +480,58 @@ where
     Challenge<SC>: BasedVectorSpace<Val<SC>>,
     SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
 {
+    verify_batch_with_shapes(config, airs, proof, public_values, common, None)
+}
+
+/// Verifies a batch proof of a [`PreparedBatch`]'s AIRs.
+///
+/// This is [`verify_batch`] over the prepared AIRs and batch data, except
+/// that each AIR's quotient sizing and next-row check come from the
+/// preparation instead of being derived again by symbolic evaluation. An
+/// instance whose proof claims a trace degree other than the prepared one is
+/// sized by symbolic evaluation, exactly as [`verify_batch`] sizes it.
+pub fn verify_batch_prepared<SC, A>(
+    config: &SC,
+    prepared: &PreparedBatch<SC, A>,
+    proof: &BatchProof<SC>,
+    public_values: &[Vec<Val<SC>>],
+) -> Result<(), BatchVerificationError<PcsError<SC>>>
+where
+    SC: SGC,
+    Val<SC>: PrimeField64,
+    SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+    A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<VerifierConstraintFolderWithLookups<'a, SC>>,
+    Challenge<SC>: BasedVectorSpace<Val<SC>>,
+    SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
+{
+    verify_batch_with_shapes(
+        config,
+        prepared.airs(),
+        proof,
+        public_values,
+        prepared.common(),
+        Some(prepared.shapes()),
+    )
+}
+
+fn verify_batch_with_shapes<SC, A>(
+    config: &SC,
+    airs: &[A],
+    proof: &BatchProof<SC>,
+    public_values: &[Vec<Val<SC>>],
+    common: &CommonData<SC>,
+    shapes: Option<&[QuotientShape]>,
+) -> Result<(), BatchVerificationError<PcsError<SC>>>
+where
+    SC: SGC,
+    Val<SC>: PrimeField64,
+    SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
+    A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>
+        + for<'a> Air<VerifierConstraintFolderWithLookups<'a, SC>>,
+    Challenge<SC>: BasedVectorSpace<Val<SC>>,
+    SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
+{
     // Public inputs reach this proof only through AIR constraints.
     // A cell listed for backend binding would go completely unbound.
     assert!(
@@ -560,32 +613,39 @@ where
             num_periodic_columns: air.num_periodic_columns(),
             ..Default::default()
         };
-        // The same symbolic evaluation checks the next-row declaration.
-        // Why: with an empty declaration the next row is never opened, and the constraints fold zeros for it.
-        // An AIR reading such a row would otherwise fail as an opaque evaluation mismatch.
-        let constraints =
-            info_span!("infer log of constraint degree", air_idx = i).in_scope(|| {
-                let evaluated = evaluate_constraints::<_, SC::Challenge, A, _>(
-                    air,
-                    layout,
-                    &all_lookups[i],
-                    &lookup_gadget,
-                );
-                AirConstraints::new(air, evaluated)
-            });
-        constraints
-            .check_next_row_reads()
-            .map_err(|UndeclaredNextRowRead { trace, column }| {
-                VerificationError::UndeclaredNextRowRead {
-                    air: Some(i),
-                    trace,
-                    column,
-                }
-            })?;
-        let log_num_chunks = constraints.log_num_quotient_chunks(
-            pcs.natural_domain_for_degree(1usize << base_db),
-            config.is_zk(),
-        );
+        // A prepared batch already ran this symbolic evaluation for this
+        // AIR and base degree, including the next-row check.
+        let log_num_chunks =
+            if let Some(log_num_chunks) = prepared_log_num_quotient_chunks(shapes, i, base_db) {
+                log_num_chunks
+            } else {
+                // The same symbolic evaluation checks the next-row declaration.
+                // Why: with an empty declaration the next row is never opened, and the constraints fold zeros for it.
+                // An AIR reading such a row would otherwise fail as an opaque evaluation mismatch.
+                let constraints = info_span!("infer log of constraint degree", air_idx = i)
+                    .in_scope(|| {
+                        let evaluated = evaluate_constraints::<_, SC::Challenge, A, _>(
+                            air,
+                            layout,
+                            &all_lookups[i],
+                            &lookup_gadget,
+                        );
+                        AirConstraints::new(air, evaluated)
+                    });
+                constraints.check_next_row_reads().map_err(
+                    |UndeclaredNextRowRead { trace, column }| {
+                        VerificationError::UndeclaredNextRowRead {
+                            air: Some(i),
+                            trace,
+                            column,
+                        }
+                    },
+                )?;
+                constraints.log_num_quotient_chunks(
+                    pcs.natural_domain_for_degree(1usize << base_db),
+                    config.is_zk(),
+                )
+            };
         log_num_quotient_chunks.push(log_num_chunks);
 
         let (_, n_chunks) =
