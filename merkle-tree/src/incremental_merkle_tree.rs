@@ -74,9 +74,9 @@ impl<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
     IncrementalMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    W: Copy + Default + Clone + Send + Sync + zeroize::Zeroize,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
-    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
+    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N> + Sync,
 {
     fn try_new(
         hash: &'a H,
@@ -145,9 +145,9 @@ impl<'a, F, W, H, C, M, const N: usize, const DIGEST_ELEMS: usize>
     for IncrementalMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    W: Copy + Default + Clone + Send + Sync + zeroize::Zeroize,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
-    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
+    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N> + Sync,
     M: Matrix<F> + zeroize::Zeroize,
 {
     type Commitment = MerkleCap<F, [W; DIGEST_ELEMS]>;
@@ -213,9 +213,9 @@ impl<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
     IncrementalMerkleTreeBuilder<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync,
-    W: Copy + Default + Send,
+    W: Copy + Default + Send + Sync,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
-    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
+    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N> + Sync,
 {
     /// Predeclare every matrix shape and initialize the per-row hash states.
     pub fn try_new(
@@ -523,8 +523,8 @@ fn try_compress_and_inject<W, C, const N: usize, const DIGEST_ELEMS: usize>(
     compress: &C,
 ) -> Result<Vec<[W; DIGEST_ELEMS]>, MerkleTreeError>
 where
-    W: Copy + Default,
-    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
+    W: Copy + Default + Send + Sync,
+    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N> + Sync,
 {
     if step == 0 || step > N || !previous.len().is_multiple_of(step) {
         return Err(MerkleTreeError::MalformedAuthenticationData);
@@ -537,30 +537,37 @@ where
     let default_digest = [W::default(); DIGEST_ELEMS];
     let mut next = try_default_digest_layer::<W, DIGEST_ELEMS>(padded_next)?;
 
-    for (node_index, output) in next.iter_mut().take(raw_next).enumerate() {
-        let first_child = node_index
-            .checked_mul(step)
-            .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
-        let mut children = [default_digest; N];
-        for (child_index, child) in children.iter_mut().take(step).enumerate() {
-            let source_index = first_child
-                .checked_add(child_index)
+    // Each node of the layer depends only on its children, so the nodes are
+    // compressed in parallel.
+    next.get_mut(..raw_next)
+        .ok_or(MerkleTreeError::MalformedAuthenticationData)?
+        .par_iter_mut()
+        .enumerate()
+        .try_for_each(|(node_index, output)| {
+            let first_child = node_index
+                .checked_mul(step)
                 .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
-            *child = *previous
-                .get(source_index)
-                .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
-        }
-        let folded = compress.compress(children);
-        *output = injection.map_or(folded, |injection| {
-            let row_digest = injection.get(node_index).copied().unwrap_or(default_digest);
-            let inputs = array::from_fn(|index| match index {
-                0 => folded,
-                1 => row_digest,
-                _ => default_digest,
+            let mut children = [default_digest; N];
+            for (child_index, child) in children.iter_mut().take(step).enumerate() {
+                let source_index = first_child
+                    .checked_add(child_index)
+                    .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
+                *child = *previous
+                    .get(source_index)
+                    .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
+            }
+            let folded = compress.compress(children);
+            *output = injection.map_or(folded, |injection| {
+                let row_digest = injection.get(node_index).copied().unwrap_or(default_digest);
+                let inputs = array::from_fn(|index| match index {
+                    0 => folded,
+                    1 => row_digest,
+                    _ => default_digest,
+                });
+                compress.compress(inputs)
             });
-            compress.compress(inputs)
-        });
-    }
+            Ok::<(), MerkleTreeError>(())
+        })?;
     Ok(next)
 }
 

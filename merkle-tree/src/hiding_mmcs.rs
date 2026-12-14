@@ -116,9 +116,9 @@ impl<'a, F, W, H, C, const N: usize, const DIGEST_ELEMS: usize>
     IncrementalHidingMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    W: Copy + Default + Clone + Send + Sync + zeroize::Zeroize,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
-    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
+    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N> + Sync,
 {
     /// Absorb and then erase the next value matrix in commitment order.
     pub fn try_absorb_matrix<M>(
@@ -225,9 +225,9 @@ impl<'a, F, W, H, C, M, const N: usize, const DIGEST_ELEMS: usize>
     for IncrementalHidingMerkleCommitment<'a, F, W, H, C, N, DIGEST_ELEMS>
 where
     F: Clone + Send + Sync + zeroize::Zeroize,
-    W: Copy + Default + Clone + Send + zeroize::Zeroize,
+    W: Copy + Default + Clone + Send + Sync + zeroize::Zeroize,
     H: IncrementalCryptographicHasher<F, [W; DIGEST_ELEMS]> + Sync,
-    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N>,
+    C: PseudoCompressionFunction<[W; DIGEST_ELEMS], N> + Sync,
     M: Matrix<F> + zeroize::Zeroize,
 {
     type Commitment = MerkleCap<F, [W; DIGEST_ELEMS]>;
@@ -369,9 +369,9 @@ where
     P: PackedValue,
     P::Value: Default + zeroize::Zeroize,
     PW: PackedValue,
-    PW::Value: Copy + Default + Clone + zeroize::Zeroize,
+    PW::Value: Copy + Default + Clone + Send + Sync + zeroize::Zeroize,
     H: IncrementalCryptographicHasher<P::Value, [PW::Value; DIGEST_ELEMS]> + Sync,
-    C: PseudoCompressionFunction<[PW::Value; DIGEST_ELEMS], N>,
+    C: PseudoCompressionFunction<[PW::Value; DIGEST_ELEMS], N> + Sync,
     R: CryptoRng + SeedableRng + Send,
     StandardUniform: Distribution<P::Value>,
 {
