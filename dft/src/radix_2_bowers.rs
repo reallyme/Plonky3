@@ -358,6 +358,45 @@ mod secret_memory_tests {
     }
 
     #[test]
+    fn recomputed_rows_match_the_lde_across_blocks_and_packed_columns() {
+        // Widths straddle every packing width, and query counts cover partial
+        // blocks and repeated rows in arbitrary order.
+        const HEIGHT: usize = 16;
+        const LOG_BLOWUP: usize = 2;
+        let dft = Radix2Bowers;
+        for width in [1, 3, 4, 7, 11, 17, 33] {
+            let input = RowMajorMatrix::new(
+                (0..HEIGHT * width)
+                    .map(|i| BabyBear::from_usize(i.wrapping_mul(2_654_435_761) % 2_013_265_921))
+                    .collect::<Vec<_>>(),
+                width,
+            );
+            let mut lde = ZeroizingMatrix::new(input);
+            let coefficients = dft
+                .coset_lde_batch_secret_with_coefficients(&mut lde, LOG_BLOWUP, BabyBear::GENERATOR)
+                .expect("valid input must retain compact coefficients");
+            reverse_matrix_index_bits(&mut lde);
+            let lde_height = lde.height();
+            for count in [1, 7, 8, 9, 16, 21, lde_height + 5] {
+                let indices = (0..count)
+                    .map(|i| (i * 37 + 11) % lde_height)
+                    .collect::<Vec<_>>();
+                let recomputed = dft
+                    .recompute_coset_lde_rows_secret(&coefficients, LOG_BLOWUP, &indices)
+                    .expect("committed rows must be recomputable");
+                assert_eq!(recomputed.width, width);
+                for (row, &index) in indices.iter().enumerate() {
+                    assert_eq!(
+                        recomputed.values[row * width..(row + 1) * width],
+                        lde.values[index * width..(index + 1) * width],
+                        "width {width}, {count} queries, row {row}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn complete_lde_reconstruction_rejects_malformed_coefficients() {
         let dft = Radix2Bowers;
         let zero_width = ZeroizingMatrix::new(RowMajorMatrix::new(Vec::<BabyBear>::new(), 0));

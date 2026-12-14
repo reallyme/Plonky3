@@ -5,7 +5,7 @@
 
 use alloc::vec::Vec;
 
-use p3_field::TwoAdicField;
+use p3_field::{PackedValue, PrimeCharacteristicRing, TwoAdicField};
 use p3_matrix::Matrix;
 use p3_matrix::dense::RowMajorMatrix;
 use p3_matrix::secret::ZeroizingRowMajorMatrix;
@@ -13,6 +13,11 @@ use p3_matrix::util::reverse_matrix_index_bits;
 use p3_maybe_rayon::prelude::*;
 use p3_util::{log2_strict_usize, reverse_bits_len};
 use thiserror::Error;
+
+/// Queried rows evaluated together in one pass over the retained
+/// coefficients, so each coefficient row is read once per block of rows
+/// rather than once per row.
+const HORNER_ROWS_PER_PASS: usize = 8;
 
 /// Stable failure classes for secret-memory DFT operations.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -199,14 +204,41 @@ where
             points.push(generator.exp_u64(exponent));
         }
         // Each queried row is an independent Horner evaluation of every
-        // column, so the rows are evaluated in parallel.
+        // column. Blocks of rows are evaluated in parallel; within a block,
+        // each coefficient row is applied to every row of the block while it
+        // is cached, and the columns are evaluated with packed arithmetic.
+        let width = coefficients.width;
+        let block_len = width
+            .checked_mul(HORNER_ROWS_PER_PASS)
+            .ok_or(SecretDftError::SizeOverflow)?;
         output
-            .par_chunks_exact_mut(coefficients.width)
-            .zip(points.par_iter())
-            .for_each(|(output_row, &point)| {
+            .par_chunks_mut(block_len)
+            .zip(points.par_chunks(HORNER_ROWS_PER_PASS))
+            .for_each(|(block, block_points)| {
+                let mut packed_points = [F::Packing::ZERO; HORNER_ROWS_PER_PASS];
+                for (packed_point, &point) in packed_points.iter_mut().zip(block_points) {
+                    *packed_point = F::Packing::from(point);
+                }
                 for coefficient_row in coefficients.row_slices().rev() {
-                    for (value, coefficient) in output_row.iter_mut().zip(coefficient_row) {
-                        *value = *value * point + *coefficient;
+                    let (packed_coefficients, suffix_coefficients) =
+                        F::Packing::pack_slice_with_suffix(coefficient_row);
+                    for ((output_row, &point), &packed_point) in block
+                        .chunks_exact_mut(width)
+                        .zip(block_points)
+                        .zip(&packed_points)
+                    {
+                        let (packed_values, suffix_values) =
+                            F::Packing::pack_slice_with_suffix_mut(output_row);
+                        for (value, &coefficient) in
+                            packed_values.iter_mut().zip(packed_coefficients)
+                        {
+                            *value = *value * packed_point + coefficient;
+                        }
+                        for (value, &coefficient) in
+                            suffix_values.iter_mut().zip(suffix_coefficients)
+                        {
+                            *value = *value * point + coefficient;
+                        }
                     }
                 }
             });
