@@ -21,7 +21,6 @@ secret-memory = [
     "p3-lookup/secret-memory",
     "p3-matrix/secret-memory",
     "p3-uni-stark/secret-memory",
-    "dep:zeroize",
 ]
 
 [dependencies]
@@ -34,12 +33,13 @@ p3-matrix.workspace = true
 p3-maybe-rayon.workspace = true
 p3-uni-stark.workspace = true
 p3-util.workspace = true
-zeroize = { workspace = true, optional = true }
 
 hashbrown.workspace = true
+secrecy.workspace = true
 serde = { workspace = true, features = ["derive", "alloc"] }
 thiserror.workspace = true
 tracing.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 p3-baby-bear = { path = "../baby-bear", features = ["secret-memory"] }

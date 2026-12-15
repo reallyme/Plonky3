@@ -582,7 +582,8 @@ impl<F: Field> AsRef<[Lookup<F>]> for Lookups<F> {
 ///
 /// # Semantics
 ///
-/// - Holds the row-wise sum of every lookup's rational contribution.
+/// - During trace generation this is the private sum of all row contributions.
+/// - In a hiding proof it includes the accumulator offset times the public challenge.
 /// - Committed once per AIR that declares at least one lookup.
 /// - Absent (no commitment) when the AIR declares no lookup.
 ///
@@ -598,6 +599,9 @@ pub struct LookupTerminal<F>(pub F);
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum LookupError {
+    /// An accumulator requires complete, nonempty rows.
+    #[error("invalid lookup accumulator shape")]
+    InvalidAccumulatorShape,
     /// One local declaration exceeds the representable per-row count bound.
     #[error("lookup weight overflow in column {column}")]
     CountWeightOverflow {

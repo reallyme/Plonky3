@@ -28,15 +28,33 @@ pub enum BatchPreparationErrorReason {
     /// A shared bus must have a single payload width across the batch.
     #[error("inconsistent lookup bus widths")]
     BusWidthMismatch,
-    /// The current transcript publishes each AIR's unmasked lookup sum.
-    #[error("hiding batch cannot protect cross-instance lookup terminals")]
-    UnmaskedLookupTerminals,
     /// The quotient degree cannot be expressed by the requested packing.
     #[error("invalid quotient sizing for air {air}")]
     InvalidQuotientSize { air: usize },
     /// A packing override would exceed the PCS rate budget.
     #[error("lookup packing exceeds the PCS blowup for air {air}")]
     LookupBudgetExceeded { air: usize },
+}
+
+/// Failure while binding per-instance lookup sums to a batch commitment.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
+pub enum LookupMaskErrorReason {
+    /// A hiding backend must supply private randomness for multiple participants.
+    #[error("private lookup randomness unavailable")]
+    RandomnessUnavailable,
+    /// The mask would disappear from the public terminal.
+    #[error("zero lookup terminal challenge")]
+    ZeroChallenge,
+    /// The declared participants disagree with the permutation traces.
+    #[error("inconsistent lookup terminal layout")]
+    InvalidLayout,
+    /// The public layout requires more storage than can be reserved.
+    #[error("lookup terminal storage unavailable")]
+    AllocationFailed,
+    /// Invalid witnesses must not expose their aggregate through a hiding proof.
+    #[error("lookup terminals do not balance")]
+    Unbalanced,
 }
 
 /// A recoverable failure during proof generation.
@@ -51,6 +69,9 @@ pub enum ProvingError<E> {
     /// The batch metadata could not be derived safely.
     #[error(transparent)]
     BatchPreparation(#[from] BatchPreparationErrorReason),
+    /// A lookup sum could not be bound to its permutation commitment.
+    #[error(transparent)]
+    LookupMask(#[from] LookupMaskErrorReason),
     /// A batch prover was given no instances.
     ///
     /// A batch commitment needs at least one matrix, so there is nothing to prove.

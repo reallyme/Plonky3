@@ -18,6 +18,7 @@ pub mod proof;
 pub mod prover;
 pub mod security;
 pub mod symbolic;
+mod terminal;
 pub(crate) mod transcript;
 pub mod verifier;
 
@@ -29,7 +30,8 @@ pub use config::{
 };
 pub use error::BatchVerificationError;
 pub use p3_uni_stark::{
-    BatchPreparationErrorReason, OpenedValues, ProvingError, VerificationError,
+    BatchPreparationErrorReason, LookupMaskErrorReason, OpenedValues, ProvingError,
+    VerificationError,
 };
 pub use prepared::{PreparedBatch, PreparedBatchError};
 pub use proof::{BatchCommitments, BatchOpenedValues, BatchProof};

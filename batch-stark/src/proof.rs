@@ -18,6 +18,8 @@ pub struct BatchProof<SC: StarkGenericConfig> {
     pub opening_proof: PcsProof<SC>,
     /// One terminal per AIR; `None` when the AIR declares no lookups.
     ///
+    /// Hiding proofs include the private accumulator offset scaled by the
+    /// challenge drawn after commitment. These masks cancel across the batch.
     /// The verifier rejects when the sum of present terminals is non-zero.
     pub lookup_terminals: Vec<Option<LookupTerminal<Challenge<SC>>>>,
     /// Per-instance log2 of the extended trace domain size.

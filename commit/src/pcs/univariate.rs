@@ -262,6 +262,14 @@ where
         Ok(None)
     }
 
+    /// Draw a fresh private extension-field value for this proof.
+    ///
+    /// A hiding backend without this capability cannot prove a batch that
+    /// needs offsets. The caller must abort rather than substitute zero.
+    fn sample_hiding_value(&self) -> Option<Challenge> {
+        None
+    }
+
     /// Build the compact periodic LDE table (height = max_period × blowup, width = num periodic columns).
     ///
     /// Default: evaluate each column at the first `extended_height` quotient points. Backends that

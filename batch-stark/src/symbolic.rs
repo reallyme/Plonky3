@@ -1,9 +1,9 @@
 use alloc::vec::Vec;
 
-use p3_air::Air;
 use p3_air::symbolic::{
     AirLayout, ConstraintLayout, SymbolicConstraints, SymbolicExpression, SymbolicExpressionExt,
 };
+use p3_air::{Air, AirBuilder};
 use p3_commit::PolynomialSpace;
 use p3_field::{Algebra, ExtensionField, Field};
 use p3_lookup::{InteractionSymbolicBuilder, Lookup, LookupProtocol};
@@ -29,26 +29,43 @@ where
     SymbolicExpressionExt<F, EF>: Algebra<EF>,
     LG: LookupProtocol,
 {
+    lookup_builder(air, layout, contexts, lookup_gadget).constraint_layout()
+}
+
+// Keep symbolic sizing and actual constraint evaluation on the same layout.
+fn lookup_builder<F, EF, A, LG>(
+    air: &A,
+    layout: AirLayout,
+    contexts: &[Lookup<F>],
+    lookup_gadget: &LG,
+) -> InteractionSymbolicBuilder<F, EF>
+where
+    F: Field,
+    EF: ExtensionField<F>,
+    A: Air<InteractionSymbolicBuilder<F, EF>>,
+    SymbolicExpressionExt<F, EF>: Algebra<EF>,
+    LG: LookupProtocol,
+{
     layout.validate_against_air(air);
-    // Permutation trace: accumulator column plus one fraction column per
-    // lookup, or empty when the AIR declares no lookup.
-    //
-    // Each AIR with lookups commits exactly one terminal extension value.
-    let (permutation_width, num_permutation_values) = if contexts.is_empty() {
-        (0, 0)
-    } else {
-        (contexts.len() + 1, 1)
+    let terminals = usize::from(!contexts.is_empty());
+    let (Some(width), Some(challenges)) = (
+        contexts.len().checked_add(terminals),
+        lookup_gadget.num_permutation_challenges(contexts.len()),
+    ) else {
+        // An invalid width cannot be evaluated. Force an unsatisfiable AIR
+        // instead of truncating a layout or indexing a wrapped allocation.
+        let mut builder = InteractionSymbolicBuilder::new(layout);
+        builder.assert_one(F::ZERO);
+        return builder;
     };
-    let num_challenges = contexts.len() * lookup_gadget.num_challenges();
-    let layout = AirLayout {
-        permutation_width,
-        num_permutation_challenges: num_challenges,
-        num_permutation_values,
+    let mut builder = InteractionSymbolicBuilder::new(AirLayout {
+        permutation_width: width,
+        num_permutation_challenges: challenges,
+        num_permutation_values: terminals,
         ..layout
-    };
-    let mut builder = InteractionSymbolicBuilder::new(layout);
+    });
     lookup_gadget.eval_air_and_lookups(air, &mut builder, contexts);
-    builder.constraint_layout()
+    builder
 }
 
 /// Quotient sizing using the domain's transition-selector degree.
@@ -162,29 +179,7 @@ where
     SymbolicExpressionExt<F, EF>: Algebra<EF>,
     LG: LookupProtocol,
 {
-    layout.validate_against_air(air);
-    let num_lookups = contexts.len();
-    let num_challenges = num_lookups * lookup_gadget.num_challenges();
-    // Permutation trace: accumulator column plus one fraction column per
-    // lookup, or empty when the AIR declares no lookup.
-    //
-    // Each AIR with lookups commits exactly one terminal extension value.
-    let (permutation_width, num_permutation_values) = if num_lookups == 0 {
-        (0, 0)
-    } else {
-        (num_lookups + 1, 1)
-    };
-    let layout = AirLayout {
-        permutation_width,
-        num_permutation_challenges: num_challenges,
-        num_permutation_values,
-        ..layout
-    };
-    let mut builder = InteractionSymbolicBuilder::new(layout);
-
-    // Evaluate AIR and lookup constraints.
-    lookup_gadget.eval_air_and_lookups(air, &mut builder, contexts);
-    builder.finish()
+    lookup_builder(air, layout, contexts, lookup_gadget).finish()
 }
 
 #[cfg(test)]

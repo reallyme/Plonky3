@@ -85,9 +85,10 @@ pub(crate) fn combine_tuple<F: Field, EF: ExtensionField<F>>(
 ///
 /// Per AIR the auxiliary trace carries one fraction column per lookup plus
 /// a single shared accumulator column at index 0. Writing
-/// `f_c[r] = V_c(r) / U_c(r)` for the per-row rational value of lookup `c`:
+/// `f_c[r] = V_c(r) / U_c(r)` for the per-row rational value of lookup `c`
+/// and `d` for the accumulator's free starting offset:
 /// ```text
-/// acc[0]   = 0
+/// acc[0]   = d
 /// acc[i+1] = acc[i] + ∑_c f_c[i]
 /// ```
 ///
@@ -96,9 +97,11 @@ pub(crate) fn combine_tuple<F: Field, EF: ExtensionField<F>>(
 ///
 /// Constraints are defined as:
 /// - **Fraction pin** (per lookup `c`): `U_c(r) * f_c[r] - V_c(r) = 0`
-/// - **Initial Constraint**: `acc[0] = 0`
 /// - **Transition Constraint**: `acc[i+1] = acc[i] + ∑_c f_c[i]`
-/// - **Final Constraint**: `terminal = acc[n-1] + ∑_c f_c[n-1]`
+/// - **Final Constraint**: `terminal = acc[n-1] + ∑_c f_c[n-1] + (γ - 1) * acc[0]`
+///
+/// The final constraint reads `acc[0]` as the accumulator's next row, which wraps on the last row.
+/// So `terminal = ∑_rows ∑_c f_c + γ * d`, where `γ` is the terminal-mask challenge.
 #[derive(Debug, Clone, Default)]
 pub struct LogUpGadget;
 
@@ -385,11 +388,14 @@ impl LookupProtocol for LogUpGadget {
     /// # Mathematical Details
     ///
     /// The accumulator at column 0 of the permutation trace satisfies:
-    /// - **first row**: `acc[0] = 0`
     /// - **transition**: `acc[r + 1] - acc[r] - ∑_c f_c[r] = 0`
-    /// - **last row**: `terminal - acc[n - 1] - ∑_c f_c[n - 1] = 0`
+    /// - **last row**: `terminal - acc[n - 1] - ∑_c f_c[n - 1] - (γ - 1) * acc[0] = 0`
     ///
     /// `terminal` is provided by the prover and committed once per AIR.
+    ///
+    /// `γ` is the terminal-mask challenge, read after every lookup's challenge pair.
+    ///
+    /// `acc[0]` is unconstrained, so `terminal = ∑_rows ∑_c f_c + γ * acc[0]`.
     ///
     /// The cross-AIR sum of committed terminals is checked to be zero after every AIR has been verified.
     fn eval_accumulator<AB>(
@@ -400,42 +406,78 @@ impl LookupProtocol for LogUpGadget {
     ) where
         AB: PermutationAirBuilder,
     {
-        // Read accumulator and per-lookup fractions before opening the
-        // mutable builder calls below.
-        let acc_local: AB::ExprEF;
-        let acc_next: AB::ExprEF;
-        let row_sum: AB::ExprEF;
+        // A malformed public layout must give an unsatisfiable constraint.
+        // This evaluator cannot return an error to its AIR caller.
+        let permutation = builder.permutation();
+        let challenges = builder.permutation_randomness();
+        let Some((&mask, pairs)) = challenges.split_last() else {
+            builder.assert_zero_ext(AB::ExprEF::ONE);
+            return;
+        };
+        let (Some((&local, fractions)), Some(next)) = (
+            permutation.current_slice().split_first(),
+            permutation.next(0),
+        ) else {
+            builder.assert_zero_ext(AB::ExprEF::ONE);
+            return;
+        };
+        if lookups.len().checked_mul(self.num_challenges()) != Some(pairs.len())
+            || fractions.len() != lookups.len()
         {
-            let permutation = builder.permutation();
-            assert!(
-                permutation.current_slice().len() > lookups.len(),
-                "Permutation trace has insufficient width"
-            );
-
-            // Accumulator lives at column 0.
-            acc_local = permutation.current(0).unwrap().into();
-            acc_next = permutation.next(0).unwrap().into();
-
-            // Sum every lookup's fraction at the current row.
-            //
-            // Lookup slot `column` maps to permutation column `column + 1`.
-            row_sum = lookups.iter().fold(AB::ExprEF::ZERO, |sum, lookup| {
-                sum + permutation.current(lookup.column + 1).unwrap().into()
-            });
+            builder.assert_zero_ext(AB::ExprEF::ONE);
+            return;
         }
-
-        // Anchor acc[0] = 0 at the start.
-        builder.when_first_row().assert_zero_ext(acc_local.clone());
+        // Exactly one fraction column follows the accumulator for each lookup.
+        let acc_local: AB::ExprEF = local.into();
+        let acc_next: AB::ExprEF = next.into();
+        let gamma: AB::ExprEF = mask.into();
+        let row_sum = fractions.iter().fold(AB::ExprEF::ZERO, |sum, &value| {
+            sum + Into::<AB::ExprEF>::into(value)
+        });
 
         // Transition: acc[r+1] = acc[r] + row_sum[r] for r in 0..n-1.
         builder
             .when_transition()
-            .assert_zero_ext(acc_next - acc_local.clone() - row_sum.clone());
+            .assert_zero_ext(acc_next.clone() - acc_local.clone() - row_sum.clone());
 
-        // Terminal binding on the last row: terminal = acc[n-1] + row_sum[n-1].
+        // Terminal binding on the last row, where the next row wraps to acc[0]:
+        //
+        //     terminal = acc[n-1] + row_sum[n-1] + (γ - 1) * acc[0]
+        //              = ∑_rows row_sum + γ * acc[0]
         builder
             .when_last_row()
-            .assert_zero_ext(terminal - acc_local - row_sum);
+            .assert_zero_ext(terminal - acc_local - row_sum - (gamma - AB::ExprEF::ONE) * acc_next);
+    }
+
+    fn offset_accumulator<EF: Field>(
+        &self,
+        permutation: &mut RowMajorMatrix<EF>,
+        offset: EF,
+    ) -> Result<(), LookupError> {
+        let width = permutation.width;
+        if width == 0
+            || permutation.values.is_empty()
+            || !permutation.values.len().is_multiple_of(width)
+        {
+            return Err(LookupError::InvalidAccumulatorShape);
+        }
+        // Touch column zero in every row, even for a zero private offset.
+        permutation
+            .values
+            .iter_mut()
+            .step_by(width)
+            .for_each(|acc| *acc += offset);
+        Ok(())
+    }
+
+    /// The last-row binding gives `bus_sum + γ * offset`.
+    fn masked_terminal<EF: Field>(
+        &self,
+        bus_sum: LookupTerminal<EF>,
+        offset: EF,
+        gamma: EF,
+    ) -> LookupTerminal<EF> {
+        LookupTerminal(bus_sum.0 + gamma * offset)
     }
 
     fn verify_terminal_sum<EF: Field>(

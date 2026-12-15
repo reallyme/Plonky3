@@ -866,6 +866,8 @@ fn guarded_lookup_quotient_on_split_cosets_matches_interleaved_full_domain() {
         &challenges,
     );
     let terminal = terminal.expect("the lookup fixture must have a terminal value");
+    // The accumulator starts at zero in this fixed quotient fixture.
+    challenges.push(Challenge::ONE);
     let permutation = permutation.flatten_to_base();
     let (_, main_data) =
         <_ as Pcs<Challenge, ConfigChallenger>>::commit(pcs, [(trace_domain, trace)])
@@ -1113,6 +1115,8 @@ fn guarded_hiding_lookup_quotient_on_split_cosets_matches_full_domain() {
         &challenges,
     );
     let terminal = terminal.expect("the lookup fixture must have a terminal value");
+    // The accumulator starts at zero in this fixed quotient fixture.
+    challenges.push(Challenge::ONE);
     let (_, main_data) = <_ as SecretPcsCommitter<Challenge, ConfigChallenger>>::commit_secret(
         pcs,
         vec![(committed_domain, SecretProverData::new(trace))],
@@ -2034,7 +2038,7 @@ fn prepared_batch_refuses_inconsistent_degrees() {
 fn security_estimate_with_and_without_lookups() {
     use p3_batch_stark::security::num_batched_openings;
     use p3_security::grinding::GrindingSites;
-    use p3_security::logup::{self, LOGUP_LABEL, LogUpAir};
+    use p3_security::logup::{self, LOGUP_LABEL, LOGUP_MASK_LABEL, LogUpAir};
     use p3_security::shape::{InstanceShape, StarkAirParams};
     use p3_security::stark::proven_security_report;
 
@@ -2116,7 +2120,9 @@ fn security_estimate_with_and_without_lookups() {
     let without = proven_security_report(&regime, &air, &shape, &[], &grinding);
     let lookup_term =
         logup::security_term(&lookups, &shape, &grinding).expect("batch uses a LogUp bus");
-    let with = proven_security_report(&regime, &air, &shape, &[lookup_term], &grinding);
+    let mask_term =
+        logup::mask_security_term(&lookups, &shape).expect("batch masks its LogUp terminals");
+    let with = proven_security_report(&regime, &air, &shape, &[lookup_term, mask_term], &grinding);
     let lookup_bits = logup::fingerprint_error(&lookups, &shape).bits();
 
     let (wo_regime, wo_bind) = without.binding();
@@ -2142,6 +2148,7 @@ fn security_estimate_with_and_without_lookups() {
     assert!(with.security_bits() <= without.security_bits());
     assert!(with.security_bits() <= lookup_bits + 1e-9);
     assert!(with.udr.terms().iter().any(|t| t.label == LOGUP_LABEL));
+    assert!(with.udr.terms().iter().any(|t| t.label == LOGUP_MASK_LABEL));
     // At these parameters the fingerprint sits below the lookup-free bound, so
     // accounting for lookups strictly lowers security and the term binds.
     if lookup_bits < without.security_bits() {
@@ -4504,122 +4511,56 @@ fn test_batch_stark_both_lookups() -> Result<(), impl Debug> {
     verify_batch(&config, &airs, &proof, &pvs, common)
 }
 
-/// The two AIRs balance on the same bus. Their individual terminals are public.
+/// Test with both local and global lookups using MulAirLookups and FibAirLookups, with ZK mode activated
 #[test]
-fn hiding_rejects_global_lookups_across_instances() {
-    const LOG_HEIGHT: usize = 5;
-    const HEIGHT: usize = 1 << LOG_HEIGHT;
-    const REPS: usize = 2;
-    let airs = vec![
-        DemoAirWithLookups::MulLookups(MulAirLookups::new(
-            MulAir { reps: REPS },
-            true,
-            true,
-            vec!["MulFib".to_owned(); REPS],
-        )),
-        DemoAirWithLookups::FibLookups(FibAirLookups::new(
-            FibonacciAir {
-                log_height: LOG_HEIGHT,
-                tamper_index: None,
-            },
-            true,
-            None,
-        )),
-    ];
-    let mul = mul_trace::<Val>(HEIGHT, REPS);
-    let fib = fib_trace::<Val>(0, 1, HEIGHT);
-    let public = [
-        vec![],
-        vec![Val::ZERO, Val::ONE, Val::from_u64(fib_n(HEIGHT))],
-    ];
+fn test_batch_stark_both_lookups_zk() -> Result<(), impl Debug> {
     let config = make_config_zk(2026);
-    let traces = [&mul, &fib];
-    let instances = StarkInstance::new_multiple(&airs, &traces, &public);
-    let data = ProverData::<MyHidingConfig>::from_instances(&config, &instances).unwrap();
-    assert!(matches!(
-        prove_batch(&config, &instances, &data),
-        Err(ProvingError::BatchPreparation(
-            BatchPreparationErrorReason::UnmaskedLookupTerminals
-        ))
-    ));
 
-    #[cfg(feature = "secret-memory")]
-    {
-        let config = make_secret_hiding_config(2026);
-        let degrees = [LOG_HEIGHT + config.is_zk(); 2];
-        let prepared = PreparedBatch::new(&config, airs, &degrees).unwrap();
-        let guarded = || {
-            prepared
-                .airs()
-                .iter()
-                .zip(traces)
-                .zip(&public)
-                .map(|((air, trace), values)| GuardedStarkInstance {
-                    air,
-                    trace: SecretProverData::new(trace.clone()),
-                    public_values: values.clone(),
-                })
-                .collect::<Vec<GuardedStarkInstance<'_, SecretHidingConfig, _>>>()
-        };
-        let data = prepared.prover_data();
-        assert!(matches!(
-            p3_batch_stark::prove_batch_guarded_inputs(&config, guarded(), data),
-            Err(ProvingError::BatchPreparation(
-                BatchPreparationErrorReason::UnmaskedLookupTerminals
-            ))
-        ));
-        assert!(matches!(
-            prove_batch_secret(&config, guarded(), data),
-            Err(SecretBatchProvingError::BatchPreparation(
-                BatchPreparationErrorReason::UnmaskedLookupTerminals
-            ))
-        ));
-        let mut observer = RecordingSecretBatchObserver::default();
-        assert!(matches!(
-            prove_batch_secret_with_observer(&config, guarded(), data, &mut observer),
-            Err(SecretBatchProvingError::BatchPreparation(
-                BatchPreparationErrorReason::UnmaskedLookupTerminals
-            ))
-        ));
-        assert_eq!(observer.started, vec![SecretBatchProvingPhase::Preparation]);
-        assert!(observer.completed.is_empty());
-        assert!(matches!(
-            prove_batch_secret_prepared(&config, guarded(), &prepared),
-            Err(SecretBatchProvingError::BatchPreparation(
-                BatchPreparationErrorReason::UnmaskedLookupTerminals
-            ))
-        ));
-    }
-}
+    let reps = 2;
+    // Create instances with both local and global lookups configuration
+    let mul_air = MulAir { reps };
+    let mul_air_lookups = MulAirLookups::new(
+        mul_air,
+        true,
+        true,
+        vec!["MulFib".to_string(), "MulFib".to_string()],
+    ); // both
 
-/// Each AIR's local lookups balance independently. Keep the opening-count
-/// regression for hiding proofs with multiple permutation traces.
-#[test]
-fn hiding_accepts_local_lookups_in_multiple_instances() -> Result<(), impl Debug> {
-    const LOG_HEIGHT: usize = 5;
-    const REPS: usize = 2;
-    let config = make_config_zk(2026);
-    let airs = core::array::from_fn::<_, 2, _>(|_| {
-        DemoAirWithLookups::MulLookups(MulAirLookups::new(
-            MulAir { reps: REPS },
-            true,
-            false,
-            vec![],
-        ))
-    });
-    let trace = mul_trace::<Val>(1 << LOG_HEIGHT, REPS);
-    let traces = [&trace, &trace];
-    let pvs = [vec![], vec![]];
-    let instances = StarkInstance::new_multiple(&airs, &traces, &pvs);
-    let prover_data = ProverData::from_instances(&config, &instances).unwrap();
+    let log_height = 5;
+    let height = 1 << log_height;
+
+    let fibonacci_air = FibonacciAir {
+        log_height,
+        tamper_index: None,
+    };
+    let fib_air_lookups = FibAirLookups::new(fibonacci_air, true, None); // global lookups
+
+    let mul_trace = mul_trace::<Val>(height, 2);
+    let fib_trace = fib_trace::<Val>(0, 1, height);
+    let fib_pis = vec![
+        Val::from_u64(0),
+        Val::from_u64(1),
+        Val::from_u64(fib_n(height)),
+    ];
+
+    // Use the enum wrapper for heterogeneous types
+    let air1 = DemoAirWithLookups::MulLookups(mul_air_lookups);
+    let air2 = DemoAirWithLookups::FibLookups(fib_air_lookups);
+
+    let airs = [air1, air2];
+    // Get lookups from the lookup-enabled AIRs
+    let prover_data = ProverData::<MyHidingConfig>::from_airs_and_degrees(
+        &config,
+        &airs,
+        &[log_height + config.is_zk(), log_height + config.is_zk()],
+    )
+    .unwrap();
     let common = &prover_data.common;
+    let traces = [&mul_trace, &fib_trace];
+
+    let instances = StarkInstance::new_multiple(&airs, &traces, &[vec![], fib_pis.clone()]);
+
     let proof = prove_batch(&config, &instances, &prover_data).unwrap();
-    assert!(
-        proof
-            .lookup_terminals
-            .iter()
-            .all(|t| t.is_some_and(|value| value.0 == Challenge::ZERO))
-    );
 
     let derived: usize = airs
         .iter()
@@ -4665,6 +4606,7 @@ fn hiding_accepts_local_lookups_in_multiple_instances() -> Result<(), impl Debug
         .sum();
     assert_eq!(derived, public + hiding);
 
+    let pvs = vec![vec![], fib_pis];
     verify_batch(&config, &airs, &proof, &pvs, common)
 }
 
@@ -6284,4 +6226,14 @@ fn verifier_rejects_an_undeclared_next_row_read() {
             }
         ))
     ));
+}
+
+#[test]
+fn reject_pre_masking_lookup_transcript() {
+    // The proof still decodes. Its old interaction pattern must not verify.
+    let (config, airs, _, pvs, _) = two_adic_compat_case();
+    let bytes = include_bytes!("fixtures/batch_stark_two_adic_unmasked_v0_8_0.postcard");
+    let proof: BatchProof<MyConfig> = postcard::from_bytes(bytes).unwrap();
+    let data = ProverData::from_airs_and_degrees(&config, &airs, &proof.degree_bits).unwrap();
+    assert!(verify_batch(&config, &airs, &proof, &pvs, &data.common).is_err());
 }

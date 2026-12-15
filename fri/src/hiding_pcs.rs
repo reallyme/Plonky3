@@ -2437,6 +2437,12 @@ where
         )))
     }
 
+    fn sample_hiding_value(&self) -> Option<Challenge> {
+        // A single field element needs no temporary seed or secondary RNG.
+        let mut rng = self.rng.lock();
+        Some(Challenge::from_basis_coefficients_fn(|_| rng.random()))
+    }
+
     fn build_periodic_lde_table(
         &self,
         periodic_cols: &[Vec<Val>],

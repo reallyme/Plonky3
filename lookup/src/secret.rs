@@ -78,7 +78,9 @@ pub enum SecretLookupGenerationError {
     InternalShapeMismatch,
 }
 
-/// Guarded permutation trace and its protocol-disclosed terminal.
+/// Guarded permutation trace and its private bus sum.
+///
+/// A hiding prover must mask the sum before publishing a terminal.
 ///
 /// AIRs without lookups return `(None, None)` and allocate no secret buffer.
 pub type SecretLookupTraceResult<EF> = Result<

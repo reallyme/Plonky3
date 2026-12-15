@@ -27,8 +27,7 @@ use p3_field::{
 };
 use p3_lookup::logup::LogUpGadget;
 use p3_lookup::{
-    InteractionSymbolicBuilder, Lookup, LookupProtocol, LookupTerminal,
-    check_multiplicity_height_bound,
+    InteractionSymbolicBuilder, Lookup, LookupProtocol, check_multiplicity_height_bound,
 };
 #[cfg(feature = "secret-memory")]
 use p3_lookup::{Kind as LookupKind, SecretLookupGenerationError};
@@ -47,6 +46,8 @@ use tracing::{debug_span, info_span, instrument};
 use zeroize::Zeroize;
 
 use crate::ProvingError;
+#[cfg(debug_assertions)]
+use crate::check_constraints::check_constraints;
 use crate::common::ProverData;
 use crate::config::{
     Challenge, Commitment, Domain, PcsProverError, StarkGenericConfig as SGC, Val,
@@ -58,6 +59,7 @@ use crate::proof::{BatchCommitments, BatchOpenedValues, BatchProof, OpenedValues
 #[cfg(feature = "secret-memory")]
 use crate::symbolic::get_log_num_quotient_chunks_for_domain;
 use crate::symbolic::{evaluate_constraints, get_constraint_layout, get_symbolic_constraints};
+use crate::terminal::TerminalMasks;
 use crate::transcript::{BatchProverTranscript, BatchShape};
 
 /// Per-instance quotient output: the chunk domains and their committed LDE matrices.
@@ -171,9 +173,6 @@ where
     /// AIRs, traces, public values, or cached lookup metadata are misaligned.
     #[error("guarded batch prover input counts are inconsistent")]
     InputCountMismatch,
-    /// The public layout is incompatible with the requested proving mode.
-    #[error(transparent)]
-    BatchPreparation(#[from] crate::BatchPreparationErrorReason),
     /// A guarded instance did not borrow the prepared AIR at this position.
     #[error("air {air} differs from the prepared instance")]
     PreparedAirMismatch { air: usize },
@@ -213,6 +212,9 @@ where
     /// A protocol-owned vector allocation failed.
     #[error("guarded batch prover allocation failed")]
     AllocationFailed,
+    /// The lookup sums could not be bound to the permutation commitment.
+    #[error(transparent)]
+    LookupMask(#[from] crate::LookupMaskErrorReason),
     /// Guarded LogUp generation rejected witness or protocol geometry.
     #[error("guarded batch prover lookup generation failed")]
     LookupGeneration(#[source] SecretLookupGenerationError),
@@ -871,8 +873,6 @@ mod guarded_trace_tests {
 /// No partial proof is ever emitted.
 ///
 /// - An empty list of instances is rejected up front as an empty batch.
-/// - A hiding PCS cannot protect the published lookup sums when two or more
-///   instances declare global interactions. Such batches are rejected.
 /// - Configuration or disclosure-budget failures return the PCS error with its proving phase.
 #[instrument(skip_all)]
 pub fn prove_batch<
@@ -977,10 +977,6 @@ where
 /// material. Main traces, lookup permutation traces, quotient evaluations,
 /// quotient LDEs, optional hiding polynomials, and private opening rounds use
 /// the guarded PCS capabilities throughout.
-///
-/// As in [`prove_batch`], a hiding PCS with global lookups in multiple
-/// instances is rejected before witness commitment. This also applies to
-/// the prepared and observer entry points.
 #[cfg(feature = "secret-memory")]
 #[instrument(skip_all)]
 pub fn prove_batch_secret<
@@ -1166,7 +1162,6 @@ where
     if common.lookups.len() != num_instances {
         return Err(Error::<SC>::InputCountMismatch);
     }
-    common.check_lookup_privacy()?;
     if let Some(global) = &common.preprocessed {
         if global.instances.len() != num_instances
             || global.matrix_to_instance.len()
@@ -1422,16 +1417,15 @@ where
     observer.phase_completed(SecretBatchProvingPhase::MainCommitment);
 
     observer.phase_started(SecretBatchProvingPhase::LookupGeneration);
-    let (lookup_challenges, lookup_pow_witness) =
+    let (mut lookup_challenges, lookup_pow_witness) =
         transcript.lookup_phase(&all_lookups, &lookup_gadget);
-    let mut lookup_terminals = Vec::new();
+    let mut masks = TerminalMasks::new(
+        all_lookups.iter().map(|lookups| !lookups.is_empty()),
+        SC::Pcs::ZK,
+        || pcs.sample_hiding_value(),
+    )
+    .inspect_err(|_| transcript.abort())?;
     let mut permutation_traces = Vec::new();
-    lookup_terminals
-        .try_reserve_exact(num_instances)
-        .map_err(|_| {
-            transcript.abort();
-            Error::<SC>::AllocationFailed
-        })?;
     permutation_traces
         .try_reserve_exact(num_lookup_instances)
         .map_err(|_| {
@@ -1440,7 +1434,6 @@ where
         })?;
     for index in 0..num_instances {
         if all_lookups[index].is_empty() {
-            lookup_terminals.push(None);
             continue;
         }
         let trace = pcs
@@ -1480,11 +1473,13 @@ where
                 transcript.abort();
                 Error::<SC>::LookupGeneration(source)
             })?;
-        let (Some(permutation), Some(terminal)) = (permutation, terminal) else {
+        let (Some(mut permutation), Some(terminal)) = (permutation, terminal) else {
             transcript.abort();
             return Err(Error::<SC>::InvalidLookupLayout);
         };
-        lookup_terminals.push(Some(terminal));
+        masks
+            .record(index, &mut permutation, terminal)
+            .inspect_err(|_| transcript.abort())?;
         permutation_traces.push((extended_trace_domains[index], permutation));
     }
     observer.phase_completed(SecretBatchProvingPhase::LookupGeneration);
@@ -1501,17 +1496,20 @@ where
     };
     observer.phase_completed(SecretBatchProvingPhase::PermutationCommitment);
 
+    let terminal_mask = transcript.permutation_phase(
+        permutation_commit_and_data
+            .as_ref()
+            .map(|(commitment, _)| commitment.clone()),
+    );
+    let lookup_terminals = masks
+        .finish(terminal_mask, &mut lookup_challenges)
+        .inspect_err(|_| transcript.abort())?;
     let terminal_values = lookup_terminals
         .iter()
         .flatten()
         .map(|terminal| terminal.0)
         .collect::<Vec<_>>();
-    let alpha = transcript.permutation_phase(
-        permutation_commit_and_data
-            .as_ref()
-            .map(|(commitment, _)| commitment.clone()),
-        &terminal_values,
-    );
+    let alpha = transcript.terminal_phase(&terminal_values);
 
     let mut permutation_indices = Vec::new();
     permutation_indices
@@ -2150,7 +2148,6 @@ where
     );
 
     let common = &prover_data.common;
-    common.check_lookup_privacy()?;
     // TODO: Extend if additional lookup gadgets are added.
     let lookup_gadget = LogUpGadget::new();
 
@@ -2169,9 +2166,6 @@ where
 
     // Read lookups from the keygen-cached CommonData (not from instances).
     let all_lookups: Vec<&[Lookup<Val<SC>>]> = common.lookups.iter().map(|l| &**l).collect();
-    // Per-AIR lookup terminal: `Some(terminal)` once filled, `None` for AIRs with no lookups.
-    let mut lookup_terminals: Vec<Option<LookupTerminal<SC::Challenge>>> =
-        all_lookups.iter().map(|_| None).collect();
 
     // Base and extended domains for every instance.
     let (trace_domains, ext_trace_domains): (Vec<Domain<SC>>, Vec<Domain<SC>>) = degrees
@@ -2294,8 +2288,21 @@ where
     // Why: the main-trace commitment and every public value are already bound.
     // The witness therefore commits the prover to the trace before the pair exists.
     // Searching for a favourable pair costs `2^lookup_proof_of_work_bits` per candidate.
-    let (challenges_per_instance, lookup_pow_witness) =
+    let (mut challenges_per_instance, lookup_pow_witness) =
         transcript.lookup_phase(&all_lookups, &lookup_gadget);
+
+    // Each accumulator starts at its own offset, which reaches the terminal scaled by the mask.
+    let mut masks = TerminalMasks::new(
+        all_lookups.iter().map(|lookups| !lookups.is_empty()),
+        SC::Pcs::ZK,
+        || pcs.sample_hiding_value(),
+    )
+    .inspect_err(|_| transcript.abort())?;
+
+    // Generated permutation traces, kept for the constraint check once the mask is drawn.
+    #[cfg(debug_assertions)]
+    let mut debug_permutations: Vec<Option<RowMajorMatrix<SC::Challenge>>> =
+        (0..n_instances).map(|_| None).collect();
 
     // Generate permutation traces for instances that have lookups.
     let mut permutation_commit_inputs = Vec::with_capacity(n_instances);
@@ -2305,42 +2312,26 @@ where
         .enumerate()
     {
         if !all_lookups[i].is_empty() {
-            // Compute the permutation argument trace and the AIR's single terminal.
-            let periodic_columns = airs[i].periodic_columns();
-            let (generated_perm, terminal) = lookup_gadget
+            let (mut generated_perm, bus_sum) = lookup_gadget
                 .generate_permutation::<Val<SC>, SC::Challenge>(
                     trace.matrix(),
                     &airs[i].preprocessed_trace(),
-                    periodic_columns.as_ref(),
+                    &airs[i].periodic_columns(),
                     pub_vals[i],
                     all_lookups[i],
                     &challenges_per_instance[i],
                 );
-
-            // Record the AIR's terminal for transcript observation and proof emission.
-            lookup_terminals[i] = terminal;
-
+            let bus_sum = bus_sum.ok_or_else(|| {
+                transcript.abort();
+                crate::LookupMaskErrorReason::InvalidLayout
+            })?;
+            masks
+                .record(i, &mut generated_perm, bus_sum)
+                .inspect_err(|_| transcript.abort())?;
             #[cfg(debug_assertions)]
             {
-                use crate::check_constraints::check_constraints;
-
-                let preprocessed_trace = airs[i].preprocessed_trace();
-
-                let perm_vals: Vec<SC::Challenge> = terminal.iter().map(|t| t.0).collect();
-                let lookup_constraints_inputs = (all_lookups[i], &lookup_gadget);
-                check_constraints(
-                    airs[i],
-                    trace.matrix(),
-                    &preprocessed_trace,
-                    &generated_perm,
-                    &challenges_per_instance[i],
-                    &perm_vals,
-                    pub_vals[i],
-                    lookup_constraints_inputs,
-                );
+                debug_permutations[i] = Some(generated_perm.clone());
             }
-
-            // Consume the generated matrix directly; no extra clone before flattening.
             permutation_commit_inputs.push((ext_domain, generated_perm.flatten_to_base()));
         }
     }
@@ -2389,22 +2380,42 @@ where
         None
     };
 
-    // Main-trace and lookup-permutation construction are the final consumers of the source
-    // matrices. Guarded callers erase and deallocate them here, before quotient and FRI work reach
-    // their peak. Borrowed callers retain the historical ownership behavior.
+    let terminal_mask = transcript.permutation_phase(
+        permutation_commit_and_data
+            .as_ref()
+            .map(|(commitment, _)| commitment.clone()),
+    );
+    let lookup_terminals = masks
+        .finish(terminal_mask, &mut challenges_per_instance)
+        .inspect_err(|_| transcript.abort())?;
+
+    // Constraint checks need the challenge and the still-live input trace.
+    #[cfg(debug_assertions)]
+    for (i, trace) in traces.iter().enumerate() {
+        if let Some(generated_perm) = &debug_permutations[i] {
+            let perm_vals: Vec<SC::Challenge> = lookup_terminals[i].iter().map(|t| t.0).collect();
+            check_constraints(
+                airs[i],
+                trace.matrix(),
+                &airs[i].preprocessed_trace(),
+                generated_perm,
+                &challenges_per_instance[i],
+                &perm_vals,
+                pub_vals[i],
+                (all_lookups[i], &lookup_gadget),
+            );
+        }
+    }
+    #[cfg(debug_assertions)]
+    drop(debug_permutations);
     for trace in traces {
         trace.release_source();
     }
 
-    // Transcript: bind the permutation commitment and every terminal, then draw alpha.
+    // Transcript: bind every terminal, then draw alpha.
     let terminal_values: Vec<Challenge<SC>> =
         lookup_terminals.iter().flatten().map(|t| t.0).collect();
-    let alpha: Challenge<SC> = transcript.permutation_phase(
-        permutation_commit_and_data
-            .as_ref()
-            .map(|(commitment, _)| commitment.clone()),
-        &terminal_values,
-    );
+    let alpha: Challenge<SC> = transcript.terminal_phase(&terminal_values);
 
     // Capture only the permutation prover data;
     //

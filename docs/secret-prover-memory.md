@@ -14,21 +14,32 @@ The ordinary prover remains the default. A secret-memory prover is a distinct
 capability whose types preserve erasure ownership across every allocation that
 can contain a witness or a value derived from one.
 
-## Privacy limitation for batch lookups
+## Batch lookup masking under review
 
-The current batch format publishes each AIR's unmasked LogUp sum.
-Two nonzero sums can cancel across AIRs while individually disclosing
-private data. Erasing temporary buffers cannot protect a published value.
-See [upstream issue #2590](https://github.com/Plonky3/Plonky3/issues/2590).
+[Issue #2590](https://github.com/Plonky3/Plonky3/issues/2590) describes a
+privacy problem in earlier batch proofs. An unmasked LogUp sum for one AIR
+can disclose witness information. Memory erasure cannot undo a disclosure
+in an existing proof.
 
-With a hiding PCS, every batch prover rejects global interactions in two
-or more instances before committing the witness. This includes guarded
-inputs and prepared batches. The check uses public declarations, so it
-also rejects disjoint buses and public payloads. Local lookups remain
-available. Never retry a rejected private statement with hiding disabled.
+This branch integrates the proposal in
+[upstream PR #2591](https://github.com/Plonky3/Plonky3/pull/2591). It needs
+independent protocol review before deployment. Ordinary and guarded hiding
+provers draw private offsets from the hiding PCS, one fewer than the number
+of participating AIRs. The last offset cancels the others. The prover shifts
+each accumulator before committing the permutation trace. Only after this
+commitment does it draw a shared challenge and publish each sum plus the
+product of that challenge and the corresponding offset. A single participating
+AIR must have a zero sum. Hiding proofs require fresh private randomness for
+every proof. Never reuse a seeded test configuration in production.
 
-This restriction does not change proof encoding or verification. Previously
-issued proofs may still disclose private data even if verification succeeds.
+The prover fails if private randomness is required but unavailable or if the
+hiding batch is unbalanced. Both sides reject a zero masking challenge.
+The new challenge changes the transcript fingerprint for every batch with
+lookups, including transparent batches. Provers and verifiers must migrate
+together. The wire type alone cannot distinguish these protocols. Retire
+earlier proofs under an explicit version policy and account for the extra
+unamplified soundness term with `p3_security::logup::mask_security_term`.
+The lookup-free transcript has no additional challenge.
 
 ## Data classification
 
