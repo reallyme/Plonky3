@@ -11,7 +11,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_matrix::secret::ZeroizingRowMajorMatrix;
 use p3_matrix::util::reverse_matrix_index_bits;
 use p3_maybe_rayon::prelude::*;
-use p3_util::{log2_strict_usize, reverse_bits_len};
+use p3_util::{checked_log_size_sum, log2_strict_usize, reverse_bits_len};
 use thiserror::Error;
 
 use crate::util::coset_shift_cols;
@@ -30,6 +30,12 @@ pub enum SecretDftError {
     /// The input height is zero or not a power of two.
     #[error("secret DFT input height must be a nonzero power of two")]
     InvalidHeight,
+    /// The field has no subgroup of the requested size.
+    #[error("secret DFT domain exceeds field two-adicity")]
+    UnsupportedDomain,
+    /// A multiplicative coset must have a nonzero shift.
+    #[error("secret DFT coset shift is zero")]
+    ZeroShift,
     /// Output dimensions cannot be represented by `usize`.
     #[error("secret DFT output dimensions overflow")]
     SizeOverflow,
@@ -42,6 +48,23 @@ pub enum SecretDftError {
     /// A requested physical row does not exist in the extended domain.
     #[error("secret DFT row query index is out of bounds")]
     QueryIndexOutOfBounds { index: usize, height: usize },
+}
+
+/// Check the complete domain before allocating, computing a generator,
+/// or transforming inputs. A checked left shift alone can discard high bits.
+pub fn checked_secret_lde_height<F: TwoAdicField>(
+    height: usize,
+    added_bits: usize,
+) -> Result<usize, SecretDftError> {
+    if !height.is_power_of_two() {
+        return Err(SecretDftError::InvalidHeight);
+    }
+    let (bits, size) = checked_log_size_sum(log2_strict_usize(height), added_bits)
+        .ok_or(SecretDftError::SizeOverflow)?;
+    if bits > F::TWO_ADICITY {
+        return Err(SecretDftError::UnsupportedDomain);
+    }
+    Ok(size)
 }
 
 /// DFT operations whose secret-derived matrix allocation remains guarded.
@@ -102,6 +125,9 @@ where
         matrix: &mut ZeroizingRowMajorMatrix<F>,
         shift: F,
     ) -> Result<(), SecretDftError> {
+        if shift.is_zero() {
+            return Err(SecretDftError::ZeroShift);
+        }
         self.idft_batch_secret(matrix)?;
         coset_shift_cols(matrix, shift);
         Ok(())
@@ -128,21 +154,38 @@ where
             return Err(SecretDftError::InvalidShape);
         }
         let block_width = columns.len();
-        let block_len = (coefficients.values.len() / width)
+        let height = checked_secret_lde_height::<F>(coefficients.height(), added_bits)?;
+        let output_len = height
             .checked_mul(block_width)
             .ok_or(SecretDftError::SizeOverflow)?;
         let mut values = Vec::new();
         values
-            .try_reserve_exact(block_len)
+            .try_reserve_exact(output_len)
             .map_err(|_| SecretDftError::AllocationFailed)?;
-        for row in coefficients.values.chunks_exact(width) {
-            values.extend_from_slice(
-                row.get(columns.clone())
-                    .ok_or(SecretDftError::InvalidShape)?,
-            );
+        values.resize(output_len, F::ZERO);
+        // Guard the final allocation before the first witness write. Copy
+        // directly into it to avoid a second compact copy of the block.
+        let mut lde = ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(values, block_width));
+        if block_width == width {
+            lde.values
+                .get_mut(..coefficients.values.len())
+                .ok_or(SecretDftError::InvalidShape)?
+                .copy_from_slice(&coefficients.values);
+        } else {
+            for (row, destination) in coefficients
+                .values
+                .chunks_exact(width)
+                .zip(lde.values.chunks_exact_mut(block_width))
+            {
+                destination.copy_from_slice(
+                    row.get(columns.clone())
+                        .ok_or(SecretDftError::InvalidShape)?,
+                );
+            }
         }
-        let block = ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(values, block_width));
-        self.recompute_coset_lde_secret(&block, added_bits)
+        self.dft_batch_secret(&mut lde)?;
+        reverse_matrix_index_bits(&mut lde);
+        Ok(lde)
     }
 
     /// Rebuild the complete bit-reversed LDE committed by the PCS from its
@@ -159,42 +202,7 @@ where
         coefficients: &ZeroizingRowMajorMatrix<F>,
         added_bits: usize,
     ) -> Result<ZeroizingRowMajorMatrix<F>, SecretDftError> {
-        if coefficients.width == 0 || !coefficients.values.len().is_multiple_of(coefficients.width)
-        {
-            return Err(SecretDftError::InvalidShape);
-        }
-        let coefficient_height = coefficients.height();
-        if coefficient_height == 0 || !coefficient_height.is_power_of_two() {
-            return Err(SecretDftError::InvalidHeight);
-        }
-
-        let added_bits_u32 = u32::try_from(added_bits).map_err(|_| SecretDftError::SizeOverflow)?;
-        let lde_height = coefficient_height
-            .checked_shl(added_bits_u32)
-            .ok_or(SecretDftError::SizeOverflow)?;
-        let coefficient_len = coefficient_height
-            .checked_mul(coefficients.width)
-            .ok_or(SecretDftError::SizeOverflow)?;
-        let output_len = lde_height
-            .checked_mul(coefficients.width)
-            .ok_or(SecretDftError::SizeOverflow)?;
-
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(output_len)
-            .map_err(|_| SecretDftError::AllocationFailed)?;
-        values.extend_from_slice(
-            coefficients
-                .values
-                .get(..coefficient_len)
-                .ok_or(SecretDftError::InvalidShape)?,
-        );
-        values.resize(output_len, F::ZERO);
-
-        let mut lde = ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(values, coefficients.width));
-        self.dft_batch_secret(&mut lde)?;
-        reverse_matrix_index_bits(&mut lde);
-        Ok(lde)
+        self.recompute_coset_lde_columns_secret(coefficients, 0..coefficients.width, added_bits)
     }
 
     /// Recompute selected physical rows of a bit-reversed LDE from retained
@@ -213,18 +221,10 @@ where
         {
             return Err(SecretDftError::InvalidShape);
         }
-        let coefficient_height = coefficients.height();
-        if coefficient_height == 0 || !coefficient_height.is_power_of_two() {
-            return Err(SecretDftError::InvalidHeight);
-        }
+        let lde_height = checked_secret_lde_height::<F>(coefficients.height(), added_bits)?;
         if indices.is_empty() {
             return Err(SecretDftError::EmptyQuerySet);
         }
-
-        let added_bits_u32 = u32::try_from(added_bits).map_err(|_| SecretDftError::SizeOverflow)?;
-        let lde_height = coefficient_height
-            .checked_shl(added_bits_u32)
-            .ok_or(SecretDftError::SizeOverflow)?;
         for &index in indices {
             if index >= lde_height {
                 return Err(SecretDftError::QueryIndexOutOfBounds {
@@ -243,6 +243,8 @@ where
             .try_reserve_exact(output_len)
             .map_err(|_| SecretDftError::AllocationFailed)?;
         output.resize(output_len, F::ZERO);
+        let mut output =
+            ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(output, coefficients.width));
 
         let log_lde_height = log2_strict_usize(lde_height);
         let generator = F::two_adic_generator(log_lde_height);
@@ -266,6 +268,7 @@ where
             .checked_mul(HORNER_ROWS_PER_PASS)
             .ok_or(SecretDftError::SizeOverflow)?;
         output
+            .values
             .par_chunks_mut(block_len)
             .zip(points.par_chunks(HORNER_ROWS_PER_PASS))
             .for_each(|(block, block_points)| {
@@ -297,9 +300,6 @@ where
                 }
             });
 
-        Ok(ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(
-            output,
-            coefficients.width,
-        )))
+        Ok(output)
     }
 }

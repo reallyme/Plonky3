@@ -156,8 +156,9 @@ where
         matrix: &mut ZeroizingRowMajorMatrix<F>,
         shift: F,
     ) -> Result<(), SecretDftError> {
+        let inverse = shift.try_inverse().ok_or(SecretDftError::ZeroShift)?;
         self.idft_batch_secret(matrix)?;
-        coset_shift_cols(matrix, shift.inverse());
+        coset_shift_cols(matrix, inverse);
         Ok(())
     }
 
@@ -167,7 +168,13 @@ where
         added_bits: usize,
         shift: F,
     ) -> Result<(), SecretDftError> {
+        if shift.is_zero() {
+            return Err(SecretDftError::ZeroShift);
+        }
         let height = validate_secret_transform_matrix(matrix)?;
+        crate::checked_secret_lde_height::<F>(height, added_bits)?
+            .checked_mul(matrix.width)
+            .ok_or(SecretDftError::SizeOverflow)?;
 
         let log_height = log2_strict_usize(height);
         let log_height_u64 = u64::try_from(log_height).map_err(|_| SecretDftError::SizeOverflow)?;
@@ -194,14 +201,11 @@ where
         added_bits: usize,
         shift: F,
     ) -> Result<ZeroizingRowMajorMatrix<F>, SecretDftError> {
-        self.idft_batch_secret(matrix)?;
-        coset_shift_cols(matrix, shift);
-
-        let added_bits_u32 = u32::try_from(added_bits).map_err(|_| SecretDftError::SizeOverflow)?;
-        let lde_height = matrix
-            .height()
-            .checked_shl(added_bits_u32)
-            .ok_or(SecretDftError::SizeOverflow)?;
+        if shift.is_zero() {
+            return Err(SecretDftError::ZeroShift);
+        }
+        let height = validate_secret_transform_matrix(matrix)?;
+        let lde_height = crate::checked_secret_lde_height::<F>(height, added_bits)?;
         let output_len = lde_height
             .checked_mul(matrix.width)
             .ok_or(SecretDftError::SizeOverflow)?;
@@ -218,6 +222,7 @@ where
             .map_err(|_| SecretDftError::AllocationFailed)?;
         lde_values.resize(output_len, F::ZERO);
         let mut lde = ZeroizingMatrix::new(RowMajorMatrix::new(lde_values, width));
+        self.coset_coefficients_secret(matrix, shift)?;
         lde.values
             .get_mut(..coefficient_len)
             .ok_or(SecretDftError::InvalidShape)?
@@ -244,10 +249,7 @@ where
         return Err(SecretDftError::InvalidShape);
     }
     let height = matrix.values.len() / matrix.width;
-    if height == 0 || !height.is_power_of_two() {
-        return Err(SecretDftError::InvalidHeight);
-    }
-    Ok(height)
+    crate::checked_secret_lde_height::<F>(height, 0)
 }
 
 #[cfg(feature = "secret-memory")]
@@ -293,7 +295,7 @@ mod secret_memory_tests {
     use alloc::vec::Vec;
 
     use p3_baby_bear::BabyBear;
-    use p3_field::{Field, PrimeCharacteristicRing};
+    use p3_field::{Field, PrimeCharacteristicRing, TwoAdicField};
     use p3_matrix::Matrix;
     use p3_matrix::dense::RowMajorMatrix;
     use p3_matrix::secret::ZeroizingMatrix;
@@ -513,6 +515,70 @@ mod secret_memory_tests {
 
         assert_eq!(result, Err(SecretDftError::InvalidHeight));
         assert!(secret.values.is_empty());
+    }
+
+    #[test]
+    fn unsupported_domains_fail_before_transforming_or_allocating() {
+        let dft = Radix2Bowers;
+        let mut secret = ZeroizingMatrix::new(fixture());
+        let added_bits = BabyBear::TWO_ADICITY - 1;
+        assert_eq!(
+            dft.coset_lde_batch_secret(&mut secret, added_bits, BabyBear::GENERATOR),
+            Err(SecretDftError::UnsupportedDomain)
+        );
+        assert!(matches!(
+            dft.coset_lde_batch_secret_with_coefficients(
+                &mut secret,
+                added_bits,
+                BabyBear::GENERATOR
+            ),
+            Err(SecretDftError::UnsupportedDomain)
+        ));
+        assert_eq!(secret.values, fixture().values);
+        assert!(matches!(
+            dft.recompute_coset_lde_secret(&secret, added_bits),
+            Err(SecretDftError::UnsupportedDomain)
+        ));
+        assert!(matches!(
+            dft.recompute_coset_lde_columns_secret(&secret, 0..1, added_bits),
+            Err(SecretDftError::UnsupportedDomain)
+        ));
+        assert!(matches!(
+            dft.recompute_coset_lde_rows_secret(&secret, added_bits, &[0]),
+            Err(SecretDftError::UnsupportedDomain)
+        ));
+        let overflow = usize::try_from(usize::BITS - 1).unwrap();
+        assert!(matches!(
+            dft.recompute_coset_lde_rows_secret(&secret, overflow, &[0]),
+            Err(SecretDftError::SizeOverflow)
+        ));
+        assert!(
+            dft.recompute_coset_lde_rows_secret(&secret, added_bits - 1, &[0])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn zero_shift_does_not_modify_the_input() {
+        let dft = Radix2Bowers;
+        let mut secret = ZeroizingMatrix::new(fixture());
+        assert_eq!(
+            dft.coset_idft_batch_secret(&mut secret, BabyBear::ZERO),
+            Err(SecretDftError::ZeroShift)
+        );
+        assert_eq!(
+            dft.coset_coefficients_secret(&mut secret, BabyBear::ZERO),
+            Err(SecretDftError::ZeroShift)
+        );
+        assert_eq!(
+            dft.coset_lde_batch_secret(&mut secret, 1, BabyBear::ZERO),
+            Err(SecretDftError::ZeroShift)
+        );
+        assert!(matches!(
+            dft.coset_lde_batch_secret_with_coefficients(&mut secret, 1, BabyBear::ZERO),
+            Err(SecretDftError::ZeroShift)
+        ));
+        assert_eq!(secret.values, fixture().values);
     }
 
     #[test]

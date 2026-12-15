@@ -20,8 +20,8 @@ use p3_commit::{Pcs, PolynomialSpace, UnivariateStarkPcs};
 use p3_field::{Algebra, BasedVectorSpace};
 use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget, Lookups};
 use p3_matrix::Matrix;
-use p3_uni_stark::Val;
-use p3_util::log2_strict_usize;
+use p3_uni_stark::{BatchPreparationErrorReason as Reason, Val, validate_degree_bits};
+use p3_util::{checked_pow2, log2_strict_usize};
 
 use crate::ProvingError;
 use crate::config::{Challenge, Commitment, Domain, PcsProverError, StarkGenericConfig as SGC};
@@ -149,6 +149,23 @@ impl<SC: SGC> ProverData<SC> {
     }
 }
 
+fn extended_trace_bits(
+    heights: impl Iterator<Item = usize>,
+    is_zk: usize,
+) -> Result<Vec<usize>, Reason> {
+    heights
+        .enumerate()
+        .map(|(air, height)| {
+            if !height.is_power_of_two() {
+                return Err(Reason::InvalidTraceHeight { air });
+            }
+            log2_strict_usize(height)
+                .checked_add(is_zk)
+                .ok_or(Reason::InvalidTraceHeight { air })
+        })
+        .collect()
+}
+
 impl<SC> ProverData<SC>
 where
     SC: SGC,
@@ -172,11 +189,8 @@ where
         SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
         A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>> + Clone,
     {
-        let degrees: Vec<usize> = instances.iter().map(|i| i.trace.height()).collect();
-        let log_ext_degrees: Vec<usize> = degrees
-            .iter()
-            .map(|&d| log2_strict_usize(d) + config.is_zk())
-            .collect();
+        let log_ext_degrees =
+            extended_trace_bits(instances.iter().map(|i| i.trace.height()), config.is_zk())?;
         let airs: Vec<A> = instances.iter().map(|i| i.air.clone()).collect();
         Self::from_airs_and_degrees(config, &airs, &log_ext_degrees)
     }
@@ -196,14 +210,10 @@ where
         A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>> + Clone,
         Val<SC>: zeroize::Zeroize,
     {
-        let degrees: Vec<usize> = instances
-            .iter()
-            .map(GuardedStarkInstance::trace_height)
-            .collect();
-        let log_ext_degrees: Vec<usize> = degrees
-            .iter()
-            .map(|&degree| log2_strict_usize(degree) + config.is_zk())
-            .collect();
+        let log_ext_degrees = extended_trace_bits(
+            instances.iter().map(GuardedStarkInstance::trace_height),
+            config.is_zk(),
+        )?;
         let airs: Vec<A> = instances
             .iter()
             .map(|instance| instance.air.clone())
@@ -235,9 +245,7 @@ where
             airs,
             trace_ext_degree_bits,
             &vec![0; airs.len()],
-            // Every override is zero, so packing cannot move the quotient bucket (the
-            // `debug_assert_eq!` below still pins that) and the blowup ceiling is
-            // unreachable from here.
+            // With no overrides the free packing budget preserves the quotient size.
             usize::MAX,
         )
     }
@@ -255,16 +263,12 @@ where
     /// * `log_blowup` - The PCS's `log_blowup`. A rate-`2^-log_blowup` low-degree test only
     ///   certifies degree `< |domain| * 2^-log_blowup`, so a quotient split into more than
     ///   `2^log_blowup` chunks asks FRI to certify a degree it has no rate budget for. Any
-    ///   instance whose override raises the chunk count past that ceiling panics here.
+    ///   instance whose override raises the chunk count past that ceiling is rejected.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If an override raises an instance's quotient chunk count past `1 << log_blowup`. This
-    /// is a hard [`assert!`] rather than a `debug_assert!`: overrides are a rare, explicit,
-    /// caller-side choice, so the recomputation costs nothing on the default path, and a
-    /// release build must not silently emit a rate-violating proof.
-    ///
-    /// Panics if two tuples of one lookup declaration differ in width.
+    /// Rejects invalid counts, domains, preprocessing, lookup declarations and
+    /// packing budgets before sending any matrices to the PCS.
     pub fn from_airs_and_degrees_with_lookup_budgets<A>(
         config: &SC,
         airs: &[A],
@@ -276,16 +280,13 @@ where
         SymbolicExpressionExt<Val<SC>, SC::Challenge>: Algebra<SC::Challenge>,
         A: Air<InteractionSymbolicBuilder<Val<SC>, SC::Challenge>>,
     {
-        assert_eq!(
-            airs.len(),
-            trace_ext_degree_bits.len(),
-            "airs and trace_ext_degree_bits must have the same length"
-        );
-        assert_eq!(
-            airs.len(),
-            lookup_budget_overrides.len(),
-            "airs and lookup_budget_overrides must have the same length"
-        );
+        if airs.len() != trace_ext_degree_bits.len() || airs.len() != lookup_budget_overrides.len()
+        {
+            return Err(Reason::InputCountMismatch.into());
+        }
+        if airs.is_empty() {
+            return Err(ProvingError::EmptyBatch);
+        }
 
         let pcs = config.pcs();
         let is_zk = config.is_zk();
@@ -295,42 +296,107 @@ where
         let mut matrix_to_instance: Vec<usize> = Vec::new();
         let mut domains_and_traces: Vec<(Domain<SC>, _)> = Vec::new();
 
-        for (i, (air, &ext_db)) in airs.iter().zip(trace_ext_degree_bits.iter()).enumerate() {
-            // Derive base trace degree bits from extended degree bits.
-            let base_db = ext_db - is_zk;
-            let maybe_prep = air.preprocessed_trace();
+        let mut degrees = Vec::with_capacity(airs.len());
+        for (air, &bits) in trace_ext_degree_bits.iter().enumerate() {
+            let invalid = Reason::InvalidTraceHeight { air };
+            let (base_bits, extended) = validate_degree_bits(
+                Some(air),
+                bits,
+                is_zk,
+                pcs.log_min_trace_height(),
+                pcs.log_max_trace_height(),
+            )
+            .map_err(|_| invalid)?;
+            degrees.push((checked_pow2(base_bits).ok_or(invalid)?, extended));
+        }
 
-            let Some(preprocessed) = maybe_prep else {
+        for (i, (air, &(degree, ext_degree))) in airs.iter().zip(&degrees).enumerate() {
+            let width = air.preprocessed_width();
+            let invalid = Reason::InvalidPreprocessing { air: i };
+            let Some(preprocessed) = air.preprocessed_trace() else {
+                if width != 0 {
+                    return Err(invalid.into());
+                }
                 instances_meta.push(None);
                 continue;
             };
-
-            let width = preprocessed.width();
+            if preprocessed.width() != width
+                || degree.checked_mul(width) != Some(preprocessed.values.len())
+            {
+                return Err(invalid.into());
+            }
             if width == 0 {
                 instances_meta.push(None);
                 continue;
             }
-
-            let degree = 1 << base_db;
-            let ext_degree = 1 << ext_db;
-            assert_eq!(
-                preprocessed.height(),
-                degree,
-                "preprocessed trace height must equal trace degree for instance {}",
-                i
-            );
-
             let domain = pcs.natural_domain_for_degree(ext_degree);
             let matrix_index = domains_and_traces.len();
-
             domains_and_traces.push((domain, preprocessed));
             matrix_to_instance.push(i);
-
             instances_meta.push(Some(PreprocessedInstanceMeta {
                 matrix_index,
                 width,
-                degree_bits: ext_db,
+                degree_bits: trace_ext_degree_bits[i],
             }));
+        }
+
+        // Build each AIR's lookups, then fold same-bus globals into shared columns.
+        //
+        // The budget is the largest fraction-pin degree that keeps the quotient
+        // chunk count fixed, so folding only removes columns, never adds work.
+        // An AIR with no spare degree gets a budget that folds nothing.
+        // Prover and verifier fold deterministically, so the layout needs no exchange.
+        let lookup_gadget = LogUpGadget::new();
+        let mut lookups = airs
+            .iter()
+            .enumerate()
+            .map(|(index, air)| {
+                Lookups::<Val<SC>>::from_air::<SC::Challenge, A>(air)
+                    .map_err(|_| Reason::InvalidLookup { air: index })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        // Validate all buses before packing. Even separately declared tuples
+        // can share a bus, including exclusive branches and other AIRs.
+        p3_lookup::check_bus_widths(&lookups).map_err(|_| Reason::BusWidthMismatch)?;
+        for (i, slot) in lookups.iter_mut().enumerate() {
+            let air = &airs[i];
+            let domain = pcs.natural_domain_for_degree(degrees[i].0);
+            let override_budget = lookup_budget_overrides[i];
+            let quotient_bits = |entries: &Lookups<Val<SC>>| {
+                get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
+                    air,
+                    AirLayout::from_air(air),
+                    domain,
+                    entries,
+                    is_zk,
+                    &lookup_gadget,
+                )
+            };
+            let log_chunks = quotient_bits(slot);
+            // A fraction-pin degree d fits when d + is_zk - 1 <= 2^log_chunks.
+            let invalid = Reason::InvalidQuotientSize { air: i };
+            let free_budget = checked_pow2(log_chunks)
+                .and_then(|chunks| chunks.checked_add(1))
+                .and_then(|limit| limit.checked_sub(is_zk))
+                .ok_or(invalid)?;
+            let unpacked = core::mem::take(slot);
+            *slot =
+                unpacked.pack_same_bus_with_degree(free_budget.max(override_budget), |lookup| {
+                    lookup_gadget.constraint_degree_with_transition(
+                        lookup,
+                        domain.transition_degree_multiple(),
+                    )
+                });
+            if override_budget > free_budget {
+                // The committed chunk count includes the ZK extension. A
+                // larger count than the rate permits cannot be certified.
+                let committed_bits = quotient_bits(slot).checked_add(is_zk).ok_or(invalid)?;
+                if committed_bits > log_blowup {
+                    return Err(Reason::LookupBudgetExceeded { air: i }.into());
+                }
+            } else if cfg!(debug_assertions) && quotient_bits(slot) != log_chunks {
+                return Err(invalid.into());
+            }
         }
 
         let (preprocessed, preprocessed_prover_data) = if domains_and_traces.is_empty() {
@@ -351,96 +417,6 @@ where
                 Some(prover_data),
             )
         };
-
-        // Build each AIR's lookups, then fold same-bus globals into shared columns.
-        //
-        // The budget is the largest fraction-pin degree that keeps the quotient
-        // chunk count fixed, so folding only removes columns, never adds work.
-        // An AIR with no spare degree gets a budget that folds nothing.
-        // Prover and verifier fold deterministically, so the layout needs no exchange.
-        let lookup_gadget = LogUpGadget::new();
-        let lookups: Vec<Lookups<Val<SC>>> = airs
-            .iter()
-            .zip(trace_ext_degree_bits.iter())
-            .zip(lookup_budget_overrides.iter())
-            .enumerate()
-            .map(|(i, ((air, &ext_db), &override_budget))| {
-                // Base trace length `N` (before any ZK extension), matching what the
-                // prover and verifier feed the degree model for this instance.
-                let trace_len = 1usize << (ext_db - is_zk);
-                let domain = pcs.natural_domain_for_degree(trace_len);
-                // The tuples of one declaration share a column, so their widths must agree.
-                let unpacked = Lookups::<Val<SC>>::from_air::<SC::Challenge, A>(air)
-                    .unwrap_or_else(|error| panic!("instance {i}: {error}"));
-
-                // `log_chunks` fixes the quotient bucket: n_chunks = 2^log_chunks.
-                let log_chunks =
-                    get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
-                        air,
-                        AirLayout::from_air(air),
-                        domain,
-                        &unpacked,
-                        is_zk,
-                        &lookup_gadget,
-                    );
-
-                // Largest fraction-pin degree still inside that bucket.
-                //
-                //     log2_ceil((d + is_zk).max(2) - 1) <= log_chunks
-                //  => d <= 2^log_chunks + 1 - is_zk
-                let free_budget = (1usize << log_chunks) + 1 - is_zk;
-                let budget = free_budget.max(override_budget);
-                let packed = unpacked.pack_same_bus_with_degree(budget, |lookup| {
-                    lookup_gadget.constraint_degree_with_transition(
-                        lookup,
-                        domain.transition_degree_multiple(),
-                    )
-                });
-
-                if override_budget <= free_budget {
-                    // No deliberate override: the fold must not have moved the quotient bucket,
-                    // exactly as before.
-                    debug_assert_eq!(
-                        get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
-                            air,
-                            AirLayout::from_air(air),
-                            domain,
-                            &packed,
-                            is_zk,
-                            &lookup_gadget,
-                        ),
-                        log_chunks,
-                        "same-bus packing must preserve the quotient chunk count when no override is set"
-                    );
-                } else {
-                    // A deliberate override is allowed to raise the bucket, but only within the
-                    // PCS's rate budget: the low-degree test certifies degree
-                    // `< |domain| * 2^-log_blowup`, so a quotient split into more than
-                    // `2^log_blowup` chunks has no soundness margin left. This is the bound
-                    // `StarkSecurityParams::new` states as a buildability condition; without
-                    // this check nothing else on the prove or verify path detects a violation.
-                    let packed_log_chunks =
-                        get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
-                            air,
-                            AirLayout::from_air(air),
-                            domain,
-                            &packed,
-                            is_zk,
-                            &lookup_gadget,
-                        );
-                    // The committed chunk count is `2^(log_chunks + is_zk)`.
-                    let log_num_chunks = packed_log_chunks + is_zk;
-                    assert!(
-                        log_num_chunks <= log_blowup,
-                        "instance {i}: lookup-budget override raised the quotient bucket to \
-                         2^{log_num_chunks} chunks, past the PCS blowup 2^{log_blowup}; \
-                         the prover cannot commit a quotient"
-                    );
-                }
-
-                packed
-            })
-            .collect();
 
         Ok(Self {
             common: CommonData {

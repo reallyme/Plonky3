@@ -32,8 +32,9 @@ use p3_batch_stark::prover::{
 };
 use p3_batch_stark::verifier::commitments_with_opening_points;
 use p3_batch_stark::{
-    BatchShape, BatchTranscriptFailure, BatchVerificationError, ProverData, ProvingError,
-    StarkGenericConfig, StarkInstance, VerificationError, prove_batch, verify_batch,
+    BatchPreparationErrorReason, BatchShape, BatchTranscriptFailure, BatchVerificationError,
+    ProverData, ProvingError, StarkGenericConfig, StarkInstance, VerificationError, prove_batch,
+    verify_batch,
 };
 #[cfg(feature = "secret-memory")]
 use p3_batch_stark::{
@@ -1833,12 +1834,16 @@ fn prepared_batch_proves_and_verifies_as_the_unprepared_path_does() {
     )
     .expect("the unprepared verifier must accept the same proof");
 
-    // AIRs other than the prepared ones are sized by symbolic evaluation.
+    // Equal-looking copies do not establish the identity of cached metadata.
     let copies = prepared.airs().to_vec();
-    let fallback = prove_batch_secret_prepared(&config, instances(&copies), &prepared)
-        .expect("equal AIRs at other addresses must still prove");
-    verify_batch_prepared(&config, &prepared, &fallback, &public_values)
-        .expect("the fallback proof must verify");
+    assert!(matches!(
+        prove_batch_secret_prepared(&config, instances(&copies), &prepared),
+        Err(SecretBatchProvingError::PreparedAirMismatch { air: 0 })
+    ));
+    assert!(matches!(
+        prove_batch_secret_prepared(&config, vec![], &prepared),
+        Err(SecretBatchProvingError::InputCountMismatch)
+    ));
 
     // Both verifiers refuse a statement the proof does not prove.
     let mut wrong = public_values.clone();
@@ -1846,13 +1851,15 @@ fn prepared_batch_proves_and_verifies_as_the_unprepared_path_does() {
     assert!(verify_batch_prepared(&config, &prepared, &proof, &wrong).is_err());
     assert!(verify_batch(&config, prepared.airs(), &proof, &wrong, prepared.common()).is_err());
 
-    // A proof claiming another trace degree is not sized from the preparation
-    // and is refused by both verifiers.
-    let mut bytes = postcard::to_allocvec(&proof).expect("proof must serialize");
+    // Changing one degree must identify the affected AIR.
+    let bytes = postcard::to_allocvec(&proof).expect("proof must serialize");
     let mut reshaped: BatchProof<SecretConfig> =
         postcard::from_bytes(&bytes).expect("proof must deserialize");
     reshaped.degree_bits[1] += 1;
-    assert!(verify_batch_prepared(&config, &prepared, &reshaped, &public_values).is_err());
+    assert!(matches!(
+        verify_batch_prepared(&config, &prepared, &reshaped, &public_values),
+        Err(BatchVerificationError::PreparedDegreeMismatch { air: 1 })
+    ));
     assert!(
         verify_batch(
             &config,
@@ -1864,22 +1871,100 @@ fn prepared_batch_proves_and_verifies_as_the_unprepared_path_does() {
         .is_err()
     );
 
-    // A flipped byte in the opening proof is refused by both verifiers.
-    let last = bytes.len() - 1;
-    bytes[last / 2] ^= 1;
-    if let Ok(tampered) = postcard::from_bytes::<BatchProof<SecretConfig>>(&bytes) {
-        assert!(verify_batch_prepared(&config, &prepared, &tampered, &public_values).is_err());
-        assert!(
-            verify_batch(
-                &config,
-                prepared.airs(),
-                &tampered,
-                &public_values,
-                prepared.common()
-            )
-            .is_err()
-        );
+    // Alter a claim directly so this always exercises both verifiers.
+    let mut tampered = proof;
+    tampered.opened_values.instances[0]
+        .base_opened_values
+        .trace_local[0] += Challenge::ONE;
+    assert!(verify_batch_prepared(&config, &prepared, &tampered, &public_values).is_err());
+    assert!(
+        verify_batch(
+            &config,
+            prepared.airs(),
+            &tampered,
+            &public_values,
+            prepared.common()
+        )
+        .is_err()
+    );
+}
+
+#[cfg(feature = "secret-memory")]
+#[test]
+fn prepared_batch_binds_an_honest_proof_even_without_preprocessing() {
+    let config = make_secret_config(0);
+    let air = CounterAir {
+        declared_next: vec![1],
+    };
+    let short = PreparedBatch::new(&config, vec![air.clone()], &[5]).unwrap();
+    let tall = PreparedBatch::new(&config, vec![air], &[6]).unwrap();
+    fn instance(air: &CounterAir) -> GuardedStarkInstance<'_, SecretConfig, CounterAir> {
+        let values = (0..32u64).flat_map(|i| [Val::from_u64(i); 2]).collect();
+        GuardedStarkInstance {
+            air,
+            trace: SecretProverData::new(RowMajorMatrix::new(values, 2)),
+            public_values: vec![],
+        }
     }
+    let proof =
+        prove_batch_secret_prepared(&config, vec![instance(&short.airs()[0])], &short).unwrap();
+    verify_batch_prepared(&config, &short, &proof, &[vec![]]).unwrap();
+    assert!(matches!(
+        verify_batch_prepared(&config, &tall, &proof, &[vec![]]),
+        Err(BatchVerificationError::PreparedDegreeMismatch { air: 0 })
+    ));
+    assert!(matches!(
+        prove_batch_secret_prepared(&config, vec![instance(&tall.airs()[0])], &tall),
+        Err(SecretBatchProvingError::PreparedDegreeMismatch { air: 0 })
+    ));
+}
+
+#[cfg(feature = "secret-memory")]
+#[test]
+fn prepared_batch_rejects_stale_preprocessing_and_foreign_airs() {
+    let config = make_secret_config(0);
+    let air = PreprocessedMulAir {
+        log_height: 5,
+        multiplier: 2,
+    };
+    assert!(matches!(
+        PreparedBatch::new(&config, vec![air], &[4]),
+        Err(PreparedBatchError::Proving(ProvingError::BatchPreparation(
+            BatchPreparationErrorReason::InvalidPreprocessing { air: 0 }
+        )))
+    ));
+    let prepared = PreparedBatch::new(&config, vec![air], &[5]).unwrap();
+    fn instance(
+        air: &PreprocessedMulAir,
+        rows: usize,
+    ) -> GuardedStarkInstance<'_, SecretConfig, PreprocessedMulAir> {
+        GuardedStarkInstance {
+            air,
+            trace: SecretProverData::new(preprocessed_mul_trace::<Val>(rows, air.multiplier)),
+            public_values: vec![],
+        }
+    }
+    let foreign = PreprocessedMulAir {
+        multiplier: 3,
+        ..air
+    };
+    assert!(matches!(
+        prove_batch_secret_prepared(&config, vec![instance(&foreign, 32)], &prepared),
+        Err(SecretBatchProvingError::PreparedAirMismatch { air: 0 })
+    ));
+    let original = &prepared.airs()[0];
+    assert!(matches!(
+        prove_batch_secret_prepared(&config, vec![instance(original, 16)], &prepared),
+        Err(SecretBatchProvingError::PreparedDegreeMismatch { air: 0 })
+    ));
+    assert!(matches!(
+        prove_batch_secret(
+            &config,
+            vec![instance(original, 16)],
+            prepared.prover_data()
+        ),
+        Err(SecretBatchProvingError::InvalidPreprocessing)
+    ));
 }
 
 #[cfg(feature = "secret-memory")]
@@ -1908,15 +1993,37 @@ fn prepared_batch_refuses_inconsistent_degrees() {
         PreparedBatch::new(&config, vec![air()], &[usize::BITS as usize]),
         Err(PreparedBatchError::DegreeBits { air: 0, .. })
     ));
-    if config.is_zk() > 0 {
+    assert!(matches!(
+        PreparedBatch::new(&config, Vec::<CounterAir>::new(), &[]),
+        Err(PreparedBatchError::Proving(ProvingError::EmptyBatch))
+    ));
+    for bits in [Val::TWO_ADICITY - 1, Val::TWO_ADICITY + 1] {
         assert!(matches!(
-            PreparedBatch::new(&config, vec![air()], &[0]),
-            Err(PreparedBatchError::DegreeBits {
-                air: 0,
-                degree_bits: 0
-            })
+            PreparedBatch::new(&config, vec![air()], &[bits]),
+            Err(PreparedBatchError::DegreeBits { air: 0, degree_bits }) if degree_bits == bits
         ));
     }
+    let zk = make_secret_hiding_config(0);
+    assert!(matches!(
+        PreparedBatch::new(&zk, vec![air()], &[0]),
+        Err(PreparedBatchError::DegreeBits {
+            air: 0,
+            degree_bits: 0
+        })
+    ));
+    assert!(matches!(
+        PreparedBatch::new(
+            &make_circle_config(),
+            vec![CounterAir {
+                declared_next: vec![1]
+            }],
+            &[1]
+        ),
+        Err(PreparedBatchError::DegreeBits {
+            air: 0,
+            degree_bits: 1
+        })
+    ));
 }
 
 /// Showcases `p3-security`: prove a real batch sharing a LogUp bus, then
@@ -2363,14 +2470,14 @@ fn test_degree_bits_too_large_rejected() -> Result<(), Box<dyn std::error::Error
 
     // Verify the error carries the correct diagnostic fields:
     //   - air: Some(0)          — first (and only) AIR instance
-    //   - maximum: TWO_ADICITY  — largest degree supported by the PCS
+    //   - maximum: TWO_ADICITY minus the two FRI blowup bits
     //   - got: BITS             — the tampered value we injected (64)
     match err {
         BatchVerificationError::Verification(VerificationError::InvalidProofShape(
             InvalidProofShapeError::DegreeBitsTooLarge { air, maximum, got },
         )) => {
             assert_eq!(air, Some(0));
-            assert_eq!(maximum, Val::TWO_ADICITY);
+            assert_eq!(maximum, Val::TWO_ADICITY - 2);
             assert_eq!(got, usize::BITS as usize);
         }
         _ => panic!("unexpected error: {err:?}"),
@@ -5209,7 +5316,6 @@ fn from_airs_and_degrees_with_lookup_budgets_packs_past_the_free_budget() {
 }
 
 #[test]
-#[should_panic(expected = "past the PCS blowup")]
 fn from_airs_and_degrees_with_lookup_budgets_rejects_overshooting_the_blowup() {
     let config = make_config(2030);
     let (air, log_height) = mul_air_with_n_same_bus_lookups(6);
@@ -5218,14 +5324,70 @@ fn from_airs_and_degrees_with_lookup_budgets_rejects_overshooting_the_blowup() {
     // Folding six same-bus interactions into one column pushes the quotient bucket well past
     // the rate budget of a `log_blowup = 1` low-degree test. Nothing downstream detects that,
     // so it has to fail here, at setup.
-    let _ = ProverData::<MyConfig>::from_airs_and_degrees_with_lookup_budgets(
+    let result = ProverData::<MyConfig>::from_airs_and_degrees_with_lookup_budgets(
         &config,
         &airs,
         &[log_height],
         &[usize::MAX],
         1,
-    )
-    .unwrap();
+    );
+    assert!(matches!(
+        result,
+        Err(ProvingError::BatchPreparation(
+            BatchPreparationErrorReason::LookupBudgetExceeded { air: 0 }
+        ))
+    ));
+}
+
+#[test]
+fn preparation_rejects_invalid_counts_heights_and_lookup_tuples() {
+    let config = make_config(0);
+    let airs = [CounterAir {
+        declared_next: vec![1],
+    }];
+    for (bits, budgets) in [(&[][..], &[0][..]), (&[3][..], &[][..])] {
+        assert!(matches!(
+            ProverData::from_airs_and_degrees_with_lookup_budgets(&config, &airs, bits, budgets, 1),
+            Err(ProvingError::BatchPreparation(
+                BatchPreparationErrorReason::InputCountMismatch
+            ))
+        ));
+    }
+    for height in [0, 3] {
+        let trace = RowMajorMatrix::new(vec![Val::ZERO; height * 2], 2);
+        let instance = StarkInstance {
+            air: &airs[0],
+            trace: &trace,
+            public_values: vec![],
+        };
+        assert!(matches!(
+            ProverData::from_instances(&config, &[instance]),
+            Err(ProvingError::BatchPreparation(
+                BatchPreparationErrorReason::InvalidTraceHeight { air: 0 }
+            ))
+        ));
+    }
+    struct BadTuples;
+    impl<F> BaseAir<F> for BadTuples {
+        fn width(&self) -> usize {
+            1
+        }
+    }
+    impl<AB: AirBuilder<F: Field> + InteractionBuilder> Air<AB> for BadTuples {
+        fn eval(&self, builder: &mut AB) {
+            let x: AB::Expr = builder.main().current_slice()[0].into();
+            builder.push_local_interaction(vec![
+                (vec![x.clone()], Count::bounded(x.clone(), 1)),
+                (vec![x.clone(), x.clone()], Count::bounded(x, 1)),
+            ]);
+        }
+    }
+    assert!(matches!(
+        ProverData::from_airs_and_degrees(&config, &[BadTuples], &[3]),
+        Err(ProvingError::BatchPreparation(
+            BatchPreparationErrorReason::InvalidLookup { air: 0 }
+        ))
+    ));
 }
 
 /// The three protocols a batch-STARK proof over `p3-fri` layers, outermost first.

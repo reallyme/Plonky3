@@ -53,7 +53,7 @@ use crate::config::{
 };
 use crate::folder::ProverConstraintFolderWithLookups;
 #[cfg(feature = "secret-memory")]
-use crate::prepared::{PreparedBatch, QuotientShape, prepared_log_num_quotient_chunks};
+use crate::prepared::{PreparedBatch, QuotientShape};
 use crate::proof::{BatchCommitments, BatchOpenedValues, BatchProof, OpenedValuesWithLookups};
 #[cfg(feature = "secret-memory")]
 use crate::symbolic::get_log_num_quotient_chunks_for_domain;
@@ -171,6 +171,12 @@ where
     /// AIRs, traces, public values, or cached lookup metadata are misaligned.
     #[error("guarded batch prover input counts are inconsistent")]
     InputCountMismatch,
+    /// A guarded instance did not borrow the prepared AIR at this position.
+    #[error("air {air} differs from the prepared instance")]
+    PreparedAirMismatch { air: usize },
+    /// A guarded trace does not have the prepared height.
+    #[error("air {air} has a different trace height from the preparation")]
+    PreparedDegreeMismatch { air: usize },
     /// Batch-STARK requires public values to be bound by AIR constraints.
     #[error("guarded batch prover does not support boundary-I/O public values")]
     UnsupportedPublicBoundary,
@@ -1043,11 +1049,10 @@ where
 
 /// Generate a guarded batch-STARK proof of a [`PreparedBatch`]'s AIRs.
 ///
-/// This is [`prove_batch_secret`] with the prepared batch data, except that
-/// each AIR's quotient sizing comes from the preparation instead of being
-/// derived again by symbolic evaluation. An instance whose AIR is not the
-/// prepared AIR at its position, or whose trace height differs from the
-/// prepared one, is sized by symbolic evaluation as before.
+/// Borrow each AIR from [`PreparedBatch::airs`] in order and supply the
+/// exact prepared trace heights. A different AIR could invalidate cached
+/// preprocessing and lookup metadata even if the quotient sizes agree.
+/// For a different batch, derive new data and use [`prove_batch_secret`].
 #[cfg(feature = "secret-memory")]
 #[instrument(skip_all)]
 pub fn prove_batch_secret_prepared<
@@ -1078,19 +1083,20 @@ where
         + SecretUnivariateStarkPcsEvaluator<SC::Challenge, SC::Challenger>,
     SC::Challenger: GrindingChallenger<Witness = Val<SC>>,
 {
-    // Prepared sizing applies only to the very AIRs it was derived from.
-    let same_airs = instances.len() == prepared.airs().len()
-        && instances
-            .iter()
-            .zip(prepared.airs())
-            .all(|(instance, air)| core::ptr::eq(instance.air, air));
-    let shapes = same_airs.then(|| prepared.shapes());
+    if instances.len() != prepared.airs().len() {
+        return Err(SecretBatchProvingError::InputCountMismatch);
+    }
+    for (air, (instance, expected)) in instances.iter().zip(prepared.airs()).enumerate() {
+        if !core::ptr::eq(instance.air, expected) {
+            return Err(SecretBatchProvingError::PreparedAirMismatch { air });
+        }
+    }
     let mut observer = NoopSecretBatchProvingObserver;
     prove_batch_secret_with_shapes(
         config,
         instances,
         prepared.prover_data(),
-        shapes,
+        Some(prepared.shapes()),
         &mut observer,
     )
 }
@@ -1261,7 +1267,6 @@ where
         .map_err(|_| Error::<SC>::LookupMultiplicityBound)?;
 
     let is_zk = config.is_zk();
-    let extension_factor = is_zk.checked_add(1).ok_or(Error::<SC>::DimensionOverflow)?;
     let pcs = config.pcs();
     let mut trace_domains = Vec::new();
     let mut extended_trace_domains = Vec::new();
@@ -1275,19 +1280,38 @@ where
     log_extended_degrees
         .try_reserve_exact(num_instances)
         .map_err(|_| Error::<SC>::AllocationFailed)?;
-    for &degree in &degrees {
-        let extended_degree = degree
-            .checked_mul(extension_factor)
+    for (index, &degree) in degrees.iter().enumerate() {
+        let base_bits =
+            usize::try_from(degree.ilog2()).map_err(|_| Error::<SC>::DimensionOverflow)?;
+        let extended_bits = base_bits
+            .checked_add(is_zk)
             .ok_or(Error::<SC>::DimensionOverflow)?;
+        let (_, extended_degree) = p3_uni_stark::validate_degree_bits(
+            Some(index),
+            extended_bits,
+            is_zk,
+            pcs.log_min_trace_height(),
+            pcs.log_max_trace_height(),
+        )
+        .map_err(|_| Error::<SC>::InvalidTraceShape)?;
+        if let Some(shapes) = shapes
+            && shapes
+                .get(index)
+                .is_none_or(|shape| shape.base_degree_bits != base_bits)
+        {
+            return Err(Error::<SC>::PreparedDegreeMismatch { air: index });
+        }
+        if let Some(metadata) = common
+            .preprocessed
+            .as_ref()
+            .and_then(|global| global.instances[index].as_ref())
+            && metadata.degree_bits != extended_bits
+        {
+            return Err(Error::<SC>::InvalidPreprocessing);
+        }
         trace_domains.push(pcs.natural_domain_for_degree(degree));
         extended_trace_domains.push(pcs.natural_domain_for_degree(extended_degree));
-        let log_degree =
-            usize::try_from(degree.ilog2()).map_err(|_| Error::<SC>::DimensionOverflow)?;
-        log_extended_degrees.push(
-            log_degree
-                .checked_add(is_zk)
-                .ok_or(Error::<SC>::DimensionOverflow)?,
-        );
+        log_extended_degrees.push(extended_bits);
     }
 
     let all_lookups = common
@@ -1321,12 +1345,9 @@ where
             num_periodic_columns: airs[index].num_periodic_columns(),
             ..Default::default()
         };
-        // A prepared batch already derived this AIR's sizing for this height.
-        let base_degree_bits = log_extended_degrees[index]
-            .checked_sub(is_zk)
-            .ok_or(Error::<SC>::DimensionOverflow)?;
-        let log_chunks = prepared_log_num_quotient_chunks(shapes, index, base_degree_bits)
-            .unwrap_or_else(|| {
+        // All prepared heights and indices were checked before deriving domains.
+        let log_chunks = shapes.map_or_else(
+            || {
                 get_log_num_quotient_chunks_for_domain::<_, SC::Challenge, A, _>(
                     airs[index],
                     layout,
@@ -1335,7 +1356,9 @@ where
                     is_zk,
                     &lookup_gadget,
                 )
-            });
+            },
+            |shapes| shapes[index].log_num_quotient_chunks,
+        );
         let chunk_log = log_chunks
             .checked_add(is_zk)
             .ok_or(Error::<SC>::DimensionOverflow)?;
@@ -2198,10 +2221,11 @@ where
             let lq_chunks = constraints
                 .log_num_quotient_chunks(pcs.natural_domain_for_degree(degrees[i]), config.is_zk());
             // Actual number of quotient chunks (doubled when ZK is enabled).
-            let n_chunks = 1 << (lq_chunks + config.is_zk());
+            let (_, n_chunks) = p3_util::checked_log_size_sum(lq_chunks, config.is_zk())
+                .ok_or(crate::BatchPreparationErrorReason::InvalidQuotientSize { air: i })?;
             Ok((lq_chunks, n_chunks))
         })
-        .collect::<Result<Vec<_>, _>>()?;
+        .collect::<Result<Vec<_>, ProvingError<PcsProverError<SC>>>>()?;
     let (log_num_quotient_chunks, num_quotient_chunks): (Vec<usize>, Vec<usize>) =
         chunk_counts.into_iter().unzip();
 
@@ -3609,8 +3633,8 @@ where
 /// column.
 ///
 /// This compatibility entry point necessarily allocates a replacement matrix.
-/// The complete guarded batch prover uses [`quotient_values_base_secret`]
-/// directly so its commitment path never performs this representation copy.
+/// The complete guarded batch prover writes the quotient directly into
+/// base-field columns to avoid copying the extension-field representation.
 #[cfg(feature = "secret-memory")]
 #[allow(clippy::too_many_arguments)]
 pub fn quotient_values_secret<SC, A, Mat, LG>(

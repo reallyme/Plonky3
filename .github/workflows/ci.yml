@@ -341,6 +341,27 @@ jobs:
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check.py test
           --packages "${{ needs.plan.outputs.packages }}"
 
+      # Run the guarded pipeline as a unit with and without Rayon. The
+      # baseline workspace run does not enable these opt-in paths.
+      - name: Test secret-memory proving and commitments
+        if: >-
+          needs.plan.outputs.rust == 'true' &&
+          (matrix.name == 'linux' ||
+           (matrix.name == 'linux, parallel' && needs.plan.outputs.parallel == 'true')) &&
+          (needs.plan.outputs.packages == '' ||
+           contains(needs.plan.outputs.packages, 'p3-batch-stark') ||
+           contains(needs.plan.outputs.packages, 'p3-fri') ||
+           contains(needs.plan.outputs.packages, 'p3-merkle-tree') ||
+           contains(needs.plan.outputs.packages, 'p3-dft') ||
+           contains(needs.plan.outputs.packages, 'p3-symmetric') ||
+           contains(needs.plan.outputs.packages, 'p3-lookup') ||
+           contains(needs.plan.outputs.packages, 'p3-uni-stark'))
+        run: >-
+          cargo nextest run --lib --tests
+          -p p3-batch-stark -p p3-fri -p p3-merkle-tree -p p3-dft
+          -p p3-symmetric -p p3-lookup -p p3-uni-stark
+          --features "${{ matrix.modes == 'parallel' && 'secret-memory,parallel' || 'secret-memory' }}"
+
       - name: Test doctests
         if: >-
           needs.plan.outputs.rust == 'true' &&
@@ -754,6 +775,14 @@ jobs:
         run: >-
           python3 scripts/check.py lint --check clippy
           --packages "${{ needs.plan.outputs.packages }}"
+
+      # Feature unification in the workspace can hide unused imports in
+      # default-feature builds of the FRI test targets.
+      - name: Lint FRI with default features
+        if: >-
+          needs.plan.outputs.rust == 'true' &&
+          (needs.plan.outputs.packages == '' || contains(needs.plan.outputs.packages, 'p3-fri'))
+        run: cargo +stable clippy -p p3-fri --all-targets -- -D warnings
 
       - name: Docs
         if: ${{ needs.plan.outputs.rust == 'true' }}

@@ -13,11 +13,12 @@ use alloc::vec::Vec;
 
 use p3_air::symbolic::{AirLayout, SymbolicExpressionExt, UndeclaredNextRowRead};
 use p3_air::{Air, BaseAir};
-use p3_commit::Pcs;
+use p3_commit::{Pcs, UnivariateStarkPcs};
 use p3_field::{Algebra, BasedVectorSpace};
 use p3_lookup::InteractionSymbolicBuilder;
 use p3_lookup::logup::LogUpGadget;
-use p3_uni_stark::{AirConstraints, ProvingError};
+use p3_uni_stark::{AirConstraints, ProvingError, validate_degree_bits};
+use p3_util::checked_pow2;
 use thiserror::Error;
 
 use crate::common::{CommonData, ProverData};
@@ -31,8 +32,7 @@ pub enum PreparedBatchError<E> {
     /// Deriving the batch data or checking an AIR failed.
     #[error(transparent)]
     Proving(#[from] ProvingError<E>),
-    /// An extended trace degree is smaller than the zero-knowledge blowup
-    /// or too large to address.
+    /// The extended trace degree is outside the PCS or machine bounds.
     #[error("air {air}: extended trace degree bits {degree_bits} are out of range")]
     DegreeBits {
         /// The instance index.
@@ -62,7 +62,8 @@ pub(crate) struct QuotientShape {
 /// AIRs together with the batch data and quotient sizing derived from them.
 ///
 /// The fields are private and nothing mutates them after construction, so
-/// the derived data always describes the AIRs this value holds. Use
+/// the derived data describes exactly these AIRs and trace heights.
+/// Prepare a separate batch for every distinct set of heights. Use
 /// [`crate::verify_batch_prepared`] and, with the `secret-memory` feature,
 /// `prove_batch_secret_prepared`.
 pub struct PreparedBatch<SC: SGC, A> {
@@ -95,16 +96,22 @@ where
         }
         let pcs = config.pcs();
         let is_zk = config.is_zk();
-        // Degrees are checked before the batch data is derived from them: an
-        // extended height must cover the zero-knowledge blowup and fit `usize`.
+        // Validate the entire batch before calling any AIR or preprocessing PCS.
         let mut degrees = Vec::with_capacity(airs.len());
         for (air, &degree_bits) in trace_ext_degree_bits.iter().enumerate() {
-            let out_of_range = PreparedBatchError::DegreeBits { air, degree_bits };
-            if degree_bits >= usize::BITS as usize {
-                return Err(out_of_range);
-            }
-            let base_degree_bits = degree_bits.checked_sub(is_zk).ok_or(out_of_range)?;
-            degrees.push((base_degree_bits, 1_usize << base_degree_bits));
+            let invalid = || PreparedBatchError::DegreeBits { air, degree_bits };
+            let (base_degree_bits, _) = validate_degree_bits(
+                Some(air),
+                degree_bits,
+                is_zk,
+                pcs.log_min_trace_height(),
+                pcs.log_max_trace_height(),
+            )
+            .map_err(|_| invalid())?;
+            degrees.push((
+                base_degree_bits,
+                checked_pow2(base_degree_bits).ok_or_else(invalid)?,
+            ));
         }
         let data = ProverData::from_airs_and_degrees(config, &airs, trace_ext_degree_bits)?;
         let lookup_gadget = LogUpGadget::new();
@@ -166,19 +173,6 @@ impl<SC: SGC, A> PreparedBatch<SC, A> {
     pub(crate) fn shapes(&self) -> &[QuotientShape] {
         &self.shapes
     }
-}
-
-/// The derived quotient chunk count for instance `index` over a base trace
-/// domain of `base_degree_bits`, when `shapes` holds one for that domain.
-pub(crate) fn prepared_log_num_quotient_chunks(
-    shapes: Option<&[QuotientShape]>,
-    index: usize,
-    base_degree_bits: usize,
-) -> Option<usize> {
-    shapes
-        .and_then(|shapes| shapes.get(index))
-        .filter(|shape| shape.base_degree_bits == base_degree_bits)
-        .map(|shape| shape.log_num_quotient_chunks)
 }
 
 fn preprocessed_width<SC: SGC>(common: &CommonData<SC>, index: usize) -> usize {

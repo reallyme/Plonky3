@@ -239,7 +239,7 @@ where
 
 /// Zeroizing state for chunked fixed-length padding-free sponge hashing.
 #[cfg(feature = "secret-memory")]
-pub struct PaddingFreeSpongeState<T, const WIDTH: usize> {
+pub struct PaddingFreeSpongeState<T: zeroize::Zeroize, const WIDTH: usize> {
     state: [T; WIDTH],
     next_rate_index: usize,
 }
@@ -252,6 +252,13 @@ where
     fn zeroize(&mut self) {
         self.state.zeroize();
         self.next_rate_index.zeroize();
+    }
+}
+
+#[cfg(feature = "secret-memory")]
+impl<T: zeroize::Zeroize, const WIDTH: usize> Drop for PaddingFreeSpongeState<T, WIDTH> {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self);
     }
 }
 
@@ -293,7 +300,7 @@ where
         }
     }
 
-    fn finalize_hash(&self, mut state: Self::State) -> [T; OUT] {
+    fn finalize_hash_in_place(&self, state: &mut Self::State) -> [T; OUT] {
         if state.next_rate_index != 0 {
             self.permutation.permute_mut(&mut state.state);
         }
@@ -991,6 +998,55 @@ mod tests {
         let output = sponge.hash_iter(input);
 
         assert_eq!(output, [60; OUT]);
+    }
+
+    #[cfg(feature = "secret-memory")]
+    #[test]
+    fn incremental_sponge_wipes_every_lane_on_drop_and_finalization() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        use zeroize::Zeroize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Copy, Clone, Default)]
+        struct Canary(u32);
+        impl Zeroize for Canary {
+            fn zeroize(&mut self) {
+                self.0.zeroize();
+                CALLS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        #[derive(Clone)]
+        struct TestPermutation;
+        impl Permutation<[Canary; 16]> for TestPermutation {
+            fn permute_mut(&self, data: &mut [Canary; 16]) {
+                data.rotate_right(1);
+            }
+        }
+        impl CryptographicPermutation<[Canary; 16]> for TestPermutation {}
+        let sponge = PaddingFreeSponge::<_, 16, 8, 8>::new(TestPermutation);
+
+        {
+            let mut state = sponge.begin_hash();
+            sponge.absorb(&mut state, [Canary(3); 4]);
+        }
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 16);
+
+        let mut state = sponge.begin_hash();
+        sponge.absorb(&mut state, [Canary(6); 4]);
+        let _digest = sponge.finalize_hash(state);
+        assert_eq!(CALLS.swap(0, Ordering::Relaxed), 16);
+
+        #[cfg(panic = "unwind")]
+        {
+            extern crate std;
+            let result = std::panic::catch_unwind(|| {
+                let mut state = sponge.begin_hash();
+                sponge.absorb(&mut state, [Canary(7); 4]);
+                panic!("abandon a partial message");
+            });
+            assert!(result.is_err());
+            assert_eq!(CALLS.swap(0, Ordering::Relaxed), 16);
+        }
     }
 
     #[cfg(feature = "secret-memory")]

@@ -312,6 +312,46 @@ where
         Ok(())
     }
 
+    /// Both commitment paths must reject invalid masking and LDE geometry
+    /// before drawing randomness or starting the streaming MMCS.
+    #[cfg(feature = "secret-memory")]
+    fn guarded_lde_dimensions<E>(
+        &self,
+        matrix: &RowMajorMatrix<Val>,
+        domain_size: usize,
+        extension_degree: usize,
+    ) -> Result<Dimensions, SecretHidingFriCommitError<crate::SecretFriCommitError<E>>>
+    where
+        Val: TwoAdicField,
+    {
+        if matrix.width == 0 || !matrix.values.len().is_multiple_of(matrix.width) {
+            return Err(SecretMatrixError::InvalidShape.into());
+        }
+        let width = matrix
+            .width
+            .checked_add(self.num_random_codewords)
+            .ok_or(SecretMatrixError::DimensionOverflow)?;
+        let randomized_height = matrix
+            .height()
+            .checked_mul(2)
+            .ok_or(SecretMatrixError::DimensionOverflow)?;
+        if domain_size != randomized_height {
+            return Err(SecretHidingFriCommitError::Inner(
+                crate::SecretFriCommitError::DomainHeightMismatch,
+            ));
+        }
+        randomized_height
+            .checked_mul(width)
+            .ok_or(SecretMatrixError::DimensionOverflow)?;
+        let height =
+            p3_dft::checked_secret_lde_height::<Val>(randomized_height, self.inner.fri.log_blowup)
+                .map_err(|error| {
+                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(error))
+                })?;
+        self.check_hiding_budget(matrix.height(), extension_degree, 1)?;
+        Ok(Dimensions { width, height })
+    }
+
     fn lde_mask_height(&self, height: usize) -> usize {
         height
             .checked_shr(u32::try_from(self.inner.fri.log_blowup).unwrap_or(u32::MAX))
@@ -488,11 +528,16 @@ where
         evaluations: Vec<(Self::Domain, SecretProverData<RowMajorMatrix<Val>>)>,
     ) -> Result<(Self::Commitment, SecretProverData<Self::SecretData>), Self::SecretCommitError>
     {
-        for (_, matrix) in &evaluations {
-            if matrix.width == 0 || !matrix.values.len().is_multiple_of(matrix.width) {
-                return Err(SecretMatrixError::InvalidShape.into());
-            }
-            self.check_hiding_budget(matrix.height(), Challenge::DIMENSION, 1)?;
+        let twice_random_codewords = self
+            .num_random_codewords
+            .checked_mul(2)
+            .ok_or(SecretMatrixError::DimensionOverflow)?;
+        for (domain, matrix) in &evaluations {
+            self.guarded_lde_dimensions::<InputMmcs::SecretError>(
+                matrix,
+                domain.size(),
+                Challenge::DIMENSION,
+            )?;
         }
 
         let mut randomized_evaluations = Vec::new();
@@ -508,10 +553,6 @@ where
         for (domain, mut matrix) in evaluations {
             let matrix_width = matrix.width();
             let original_height = matrix.height();
-            let twice_random_codewords = self
-                .num_random_codewords
-                .checked_mul(2)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
             let additional_columns = matrix_width
                 .checked_add(twice_random_codewords)
                 .ok_or(SecretMatrixError::DimensionOverflow)?;
@@ -575,11 +616,6 @@ where
         evaluations: Vec<(Self::Domain, SecretProverData<RowMajorMatrix<Val>>)>,
     ) -> Result<(Self::Commitment, SecretProverData<Self::SecretData>), Self::SecretCommitError>
     {
-        let blowup_shift = u32::try_from(self.inner.fri.log_blowup).map_err(|_| {
-            SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
-                p3_dft::SecretDftError::SizeOverflow,
-            ))
-        })?;
         let twice_random_codewords = self
             .num_random_codewords
             .checked_mul(2)
@@ -589,41 +625,11 @@ where
             .try_reserve_exact(evaluations.len())
             .map_err(|_| SecretHidingFriCommitError::AllocationFailed)?;
         for (domain, matrix) in &evaluations {
-            if matrix.width == 0 || !matrix.values.len().is_multiple_of(matrix.width) {
-                return Err(SecretMatrixError::InvalidShape.into());
-            }
-            let matrix_width = matrix.width();
-            let original_height = matrix.height();
-            let additional_columns = matrix_width
-                .checked_add(twice_random_codewords)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
-            let physical_width = matrix_width
-                .checked_add(additional_columns)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
-            original_height
-                .checked_mul(physical_width)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
-            let randomized_width = matrix_width
-                .checked_add(self.num_random_codewords)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
-            let randomized_height = original_height
-                .checked_mul(2)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
-            if domain.size() != randomized_height {
-                return Err(SecretHidingFriCommitError::Inner(
-                    crate::SecretFriCommitError::DomainHeightMismatch,
-                ));
-            }
-            self.check_hiding_budget(original_height, Challenge::DIMENSION, 1)?;
-            let lde_height = randomized_height.checked_shl(blowup_shift).ok_or(
-                SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
-                    p3_dft::SecretDftError::SizeOverflow,
-                )),
-            )?;
-            lde_dimensions.push(Dimensions {
-                width: randomized_width,
-                height: lde_height,
-            });
+            lde_dimensions.push(self.guarded_lde_dimensions::<InputMmcs::SecretError>(
+                matrix,
+                domain.size(),
+                Challenge::DIMENSION,
+            )?);
         }
 
         let mut lde_stream =
@@ -674,7 +680,8 @@ where
                 })?;
             for start in (0..randomized_width).step_by(crate::two_adic_pcs::LDE_COLUMN_BLOCK) {
                 let end = start
-                    .saturating_add(crate::two_adic_pcs::LDE_COLUMN_BLOCK)
+                    .checked_add(crate::two_adic_pcs::LDE_COLUMN_BLOCK)
+                    .ok_or(SecretMatrixError::DimensionOverflow)?
                     .min(randomized_width);
                 let block = self
                     .inner
@@ -1109,11 +1116,6 @@ where
                 crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::SizeOverflow),
             ))
         })?;
-        let added_bits_u32 = u32::try_from(added_bits).map_err(|_| {
-            SecretGeneratedQuotientCommitError::Commitment(SecretHidingFriCommitError::Inner(
-                crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::SizeOverflow),
-            ))
-        })?;
         let mut lde_dimensions = Vec::new();
         lde_dimensions
             .try_reserve_exact(total_chunks)
@@ -1132,9 +1134,10 @@ where
                     )
                 })?;
             let rows_per_chunk = plan.domain().size() / plan.num_chunks();
-            let lde_height = rows_per_chunk.checked_shl(added_bits_u32).ok_or_else(|| {
+            let lde_height = p3_dft::checked_secret_lde_height::<Val>(rows_per_chunk, added_bits)
+                .map_err(|error| {
                 SecretGeneratedQuotientCommitError::Commitment(SecretHidingFriCommitError::Inner(
-                    crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::SizeOverflow),
+                    crate::SecretFriCommitError::Dft(error),
                 ))
             })?;
             for _ in 0..plan.num_chunks() {
@@ -1286,21 +1289,13 @@ where
                     chunk.try_widen_with_random_cols(self.num_random_codewords, &mut rng)?;
                 }
 
-                let added_bits = self.inner.fri.log_blowup.checked_add(1).ok_or(
-                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
-                        p3_dft::SecretDftError::SizeOverflow,
-                    )),
-                )?;
-                let added_bits_u32 = u32::try_from(added_bits).map_err(|_| {
-                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
-                        p3_dft::SecretDftError::SizeOverflow,
-                    ))
+                let lde_height = p3_dft::checked_secret_lde_height::<Val>(
+                    rows_per_chunk,
+                    added_bits,
+                )
+                .map_err(|error| {
+                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(error))
                 })?;
-                let lde_height = rows_per_chunk.checked_shl(added_bits_u32).ok_or(
-                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
-                        p3_dft::SecretDftError::SizeOverflow,
-                    )),
-                )?;
                 let rows_per_chunk_u64 = u64::try_from(rows_per_chunk).map_err(|_| {
                     SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
                         p3_dft::SecretDftError::SizeOverflow,
@@ -1523,11 +1518,6 @@ where
                 crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::SizeOverflow),
             ))
         })?;
-        let added_bits_u32 = u32::try_from(added_bits).map_err(|_| {
-            SecretGeneratedQuotientCommitError::Commitment(SecretHidingFriCommitError::Inner(
-                crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::SizeOverflow),
-            ))
-        })?;
         let mut lde_dimensions = Vec::new();
         lde_dimensions
             .try_reserve_exact(total_chunks)
@@ -1546,9 +1536,10 @@ where
                     )
                 })?;
             let rows_per_chunk = plan.domain().size() / plan.num_chunks();
-            let lde_height = rows_per_chunk.checked_shl(added_bits_u32).ok_or_else(|| {
+            let lde_height = p3_dft::checked_secret_lde_height::<Val>(rows_per_chunk, added_bits)
+                .map_err(|error| {
                 SecretGeneratedQuotientCommitError::Commitment(SecretHidingFriCommitError::Inner(
-                    crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::SizeOverflow),
+                    crate::SecretFriCommitError::Dft(error),
                 ))
             })?;
             for _ in 0..plan.num_chunks() {
@@ -1651,11 +1642,13 @@ where
                     chunk.try_widen_with_random_cols(self.num_random_codewords, &mut rng)?;
                 }
 
-                let lde_height = rows_per_chunk.checked_shl(added_bits_u32).ok_or(
-                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
-                        p3_dft::SecretDftError::SizeOverflow,
-                    )),
-                )?;
+                let lde_height = p3_dft::checked_secret_lde_height::<Val>(
+                    rows_per_chunk,
+                    added_bits,
+                )
+                .map_err(|error| {
+                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(error))
+                })?;
                 let rows_per_chunk_u64 = u64::try_from(rows_per_chunk).map_err(|_| {
                     SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(
                         p3_dft::SecretDftError::SizeOverflow,
@@ -3067,7 +3060,41 @@ mod tests {
 
     #[cfg(feature = "secret-memory")]
     #[test]
-    fn guarded_hiding_commit_erases_randomized_state_after_inner_error() {
+    fn guarded_hiding_commits_reject_oversized_lde_before_rng() {
+        let mut pcs = make_secret_hiding_pcs(NUM_RANDOM_CODEWORDS);
+        let control = make_secret_hiding_pcs(NUM_RANDOM_CODEWORDS);
+        pcs.inner.fri.log_blowup = <Val as p3_field::TwoAdicField>::TWO_ADICITY;
+        let domain =
+            <SecretHidingPcs as Pcs<Challenge, Challenger>>::natural_domain_for_degree(&pcs, 32);
+        let inputs = || {
+            vec![(
+                domain,
+                SecretProverData::new(RowMajorMatrix::new(vec![Val::ONE; 16], 1)),
+            )]
+        };
+        let retained =
+            <SecretHidingPcs as SecretPcsCommitter<Challenge, Challenger>>::commit_secret(
+                &pcs,
+                inputs(),
+            );
+        let detached = <SecretHidingPcs as SecretDetachedPcsCommitter<Challenge, Challenger>>::commit_detached_secret(&pcs, inputs());
+        for result in [retained, detached] {
+            assert!(matches!(
+                result,
+                Err(SecretHidingFriCommitError::Inner(
+                    crate::SecretFriCommitError::Dft(p3_dft::SecretDftError::UnsupportedDomain)
+                ))
+            ));
+        }
+        assert_eq!(
+            pcs.rng.lock().random::<u64>(),
+            control.rng.lock().random::<u64>()
+        );
+    }
+
+    #[cfg(feature = "secret-memory")]
+    #[test]
+    fn guarded_hiding_commit_rejects_wrong_domain_before_masking() {
         let pcs = make_secret_hiding_pcs(NUM_RANDOM_CODEWORDS);
         let oversized_domain =
             <SecretHidingPcs as Pcs<Challenge, Challenger>>::natural_domain_for_degree(&pcs, 64);
@@ -3529,7 +3556,9 @@ mod tests {
             &standard_pcs,
             32,
         );
-        let matrix = RowMajorMatrix::new((1_u8..=32).map(Val::from_u8).collect_vec(), 2);
+        // Exercise a partial last block after the hiding columns are appended.
+        const WIDTH: usize = 2 * crate::two_adic_pcs::LDE_COLUMN_BLOCK + 3;
+        let matrix = RowMajorMatrix::new((0..16 * WIDTH).map(Val::from_usize).collect_vec(), WIDTH);
 
         let (ordinary_commitment, ordinary_data) =
             <SecretHidingPcs as Pcs<Challenge, Challenger>>::commit(

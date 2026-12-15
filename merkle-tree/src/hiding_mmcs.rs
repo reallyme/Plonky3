@@ -1551,7 +1551,7 @@ mod tests {
             }
         }
 
-        fn finalize_hash(&self, state: Self::State) -> [F; STREAM_DIGEST_ELEMS] {
+        fn finalize_hash_in_place(&self, state: &mut Self::State) -> [F; STREAM_DIGEST_ELEMS] {
             [state[0] + state[2], state[1]]
         }
     }

@@ -220,8 +220,8 @@ where
         self.inner.absorb(state, F::into_byte_stream(input));
     }
 
-    fn finalize_hash(&self, state: Self::State) -> [u8; N] {
-        self.inner.finalize_hash(state)
+    fn finalize_hash_in_place(&self, state: &mut Self::State) -> [u8; N] {
+        self.inner.finalize_hash_in_place(state)
     }
 }
 
@@ -261,17 +261,14 @@ where
         }
     }
 
-    fn finalize_hash(&self, state: Self::State) -> [u32; N] {
-        let IncrementalSerializationState {
-            mut inner,
-            pending,
-            pending_len,
-        } = state;
-        if *pending_len != 0 {
-            self.inner
-                .absorb(&mut inner, core::iter::once(u32::from_le_bytes(*pending)));
+    fn finalize_hash_in_place(&self, state: &mut Self::State) -> [u32; N] {
+        if *state.pending_len != 0 {
+            self.inner.absorb(
+                &mut state.inner,
+                core::iter::once(u32::from_le_bytes(*state.pending)),
+            );
         }
-        self.inner.finalize_hash(inner)
+        self.inner.finalize_hash_in_place(&mut state.inner)
     }
 }
 
@@ -311,17 +308,14 @@ where
         }
     }
 
-    fn finalize_hash(&self, state: Self::State) -> [u64; N] {
-        let IncrementalSerializationState {
-            mut inner,
-            pending,
-            pending_len,
-        } = state;
-        if *pending_len != 0 {
-            self.inner
-                .absorb(&mut inner, core::iter::once(u64::from_le_bytes(*pending)));
+    fn finalize_hash_in_place(&self, state: &mut Self::State) -> [u64; N] {
+        if *state.pending_len != 0 {
+            self.inner.absorb(
+                &mut state.inner,
+                core::iter::once(u64::from_le_bytes(*state.pending)),
+            );
         }
-        self.inner.finalize_hash(inner)
+        self.inner.finalize_hash_in_place(&mut state.inner)
     }
 }
 
@@ -470,7 +464,7 @@ mod tests {
             state.extend(input);
         }
 
-        fn finalize_hash(&self, state: Self::State) -> [u64; 2] {
+        fn finalize_hash_in_place(&self, state: &mut Self::State) -> [u64; 2] {
             fold_words(state.iter().copied())
         }
     }

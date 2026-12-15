@@ -27,6 +27,12 @@ where
     /// A generic STARK verification failure.
     #[error(transparent)]
     Verification(#[from] VerificationError<PcsErr>),
+    /// A proof claims a different trace height from the prepared statement.
+    #[error("air {air} has a different trace height from the preparation")]
+    PreparedDegreeMismatch {
+        /// Index in the prepared batch.
+        air: usize,
+    },
     /// A lookup-argument verification failure.
     #[error(transparent)]
     Lookup(#[from] LookupError),

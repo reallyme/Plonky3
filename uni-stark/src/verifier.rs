@@ -42,7 +42,14 @@ pub fn validate_degree_bits(
     //
     // Why: the base domain is built from this proof-supplied height before the opening runs.
     // A height the backend's domain arithmetic cannot handle has to be caught here.
-    let minimum = is_zk + min_log_degree;
+    let minimum =
+        is_zk
+            .checked_add(min_log_degree)
+            .ok_or(InvalidProofShapeError::DegreeBitsTooSmall {
+                air,
+                minimum: usize::MAX,
+                got: degree_bits,
+            })?;
     if degree_bits < minimum {
         return Err(InvalidProofShapeError::DegreeBitsTooSmall {
             air,

@@ -125,9 +125,8 @@ impl<Dft> TwoAdicPeriodicEvaluator<Dft> {
         // columns out side by side, so one batched coset LDE extrapolates them
         // all. Each column of a batch is transformed independently, so this
         // equals extrapolating the columns one at a time.
-        let padded_capacity = max_period
-            .checked_mul(num_cols)
-            .expect("row-major periodic table capacity overflow");
+        // The checked extended capacity includes exactly one nonzero blowup factor.
+        let padded_capacity = row_major_capacity / blowup;
         let mut padded = Vec::with_capacity(padded_capacity);
         for row in 0..max_period {
             for col in periodic_table.as_slice() {

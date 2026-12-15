@@ -28,7 +28,9 @@ pub use config::{
     StarkGenericConfig, Val,
 };
 pub use error::BatchVerificationError;
-pub use p3_uni_stark::{OpenedValues, ProvingError, VerificationError};
+pub use p3_uni_stark::{
+    BatchPreparationErrorReason, OpenedValues, ProvingError, VerificationError,
+};
 pub use prepared::{PreparedBatch, PreparedBatchError};
 pub use proof::{BatchCommitments, BatchOpenedValues, BatchProof};
 #[cfg(feature = "secret-memory")]

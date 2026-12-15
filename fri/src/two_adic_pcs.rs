@@ -371,8 +371,6 @@ where
     }
 
     fn max_lde_height(&self) -> Result<usize, SecretMatrixError> {
-        let shift =
-            u32::try_from(self.log_blowup).map_err(|_| SecretMatrixError::DimensionOverflow)?;
         let mut maximum = None;
         for coefficients in self.coefficients.iter() {
             let width = coefficients.width;
@@ -383,9 +381,9 @@ where
             if coefficient_height == 0 || !coefficient_height.is_power_of_two() {
                 return Err(SecretMatrixError::InvalidShape);
             }
-            let height = coefficient_height
-                .checked_shl(shift)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
+            let height =
+                p3_dft::checked_secret_lde_height::<F>(coefficient_height, self.log_blowup)
+                    .map_err(|_| SecretMatrixError::DimensionOverflow)?;
             maximum = Some(maximum.map_or(height, |current: usize| current.max(height)));
         }
         maximum.ok_or(SecretMatrixError::InvalidShape)
@@ -397,8 +395,6 @@ where
     /// been erased. Opening preflight must therefore use this source rather
     /// than treating live MMCS matrices as persistent shape metadata.
     pub(crate) fn retained_lde_dimensions(&self) -> Result<Vec<Dimensions>, SecretMatrixError> {
-        let shift =
-            u32::try_from(self.log_blowup).map_err(|_| SecretMatrixError::DimensionOverflow)?;
         let mut dimensions = Vec::new();
         dimensions
             .try_reserve_exact(self.coefficients.len())
@@ -412,9 +408,9 @@ where
             if coefficient_height == 0 || !coefficient_height.is_power_of_two() {
                 return Err(SecretMatrixError::InvalidShape);
             }
-            let height = coefficient_height
-                .checked_shl(shift)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
+            let height =
+                p3_dft::checked_secret_lde_height::<F>(coefficient_height, self.log_blowup)
+                    .map_err(|_| SecretMatrixError::DimensionOverflow)?;
             dimensions.push(Dimensions { width, height });
         }
         if dimensions.is_empty() {
@@ -502,6 +498,11 @@ pub(crate) const LDE_COLUMN_BLOCK: usize = 64;
 #[cfg(feature = "secret-memory")]
 const EVALUATION_COLUMN_BLOCK: usize = 64;
 
+/// Cap public scratch space independently of trace height. For a quartic
+/// extension over a 32-bit field this takes 16 KiB per active evaluation.
+#[cfg(feature = "secret-memory")]
+const EVALUATION_POWER_WINDOW: usize = 1024;
+
 #[cfg(feature = "secret-memory")]
 impl<Val, Dft, InputMmcs, FriMmcs> TwoAdicFriPcs<Val, Dft, InputMmcs, FriMmcs>
 where
@@ -584,17 +585,16 @@ where
             return Err(SecretFriCommitError::EmptyRetainedCoefficients);
         }
 
-        let blowup_shift =
-            u32::try_from(self.fri.log_blowup).map_err(|_| SecretMatrixError::DimensionOverflow)?;
         let mut lde_heights = Vec::new();
         lde_heights
             .try_reserve_exact(prover_data.coefficients.len())
             .map_err(|_| SecretFriCommitError::AllocationFailed)?;
         for coefficients in prover_data.coefficients.iter() {
-            let lde_height = coefficients
-                .height()
-                .checked_shl(blowup_shift)
-                .ok_or(SecretMatrixError::DimensionOverflow)?;
+            let lde_height = p3_dft::checked_secret_lde_height::<Val>(
+                coefficients.height(),
+                self.fri.log_blowup,
+            )
+            .map_err(SecretFriCommitError::Dft)?;
             lde_heights.push(lde_height);
         }
         let max_lde_height = lde_heights
@@ -668,6 +668,9 @@ where
         if target_height == 0 || !target_height.is_power_of_two() {
             return Err(SecretMatrixError::InvalidShape.into());
         }
+        let committed_lde_height =
+            p3_dft::checked_secret_lde_height::<Val>(coefficient_height, self.fri.log_blowup)
+                .map_err(SecretFriEvaluationError::Dft)?;
         let output_len = target_height
             .checked_mul(width)
             .ok_or(SecretMatrixError::DimensionOverflow)?;
@@ -678,11 +681,6 @@ where
         values.resize(output_len, Val::ZERO);
         let mut evaluations = SecretProverData::new(RowMajorMatrix::new(values, width));
 
-        let blowup_shift =
-            u32::try_from(self.fri.log_blowup).map_err(|_| SecretMatrixError::DimensionOverflow)?;
-        let committed_lde_height = coefficient_height
-            .checked_shl(blowup_shift)
-            .ok_or(SecretMatrixError::DimensionOverflow)?;
         if domain.shift() == Val::GENERATOR && committed_lde_height >= target_height {
             // The ordinary PCS takes a bit-reversed prefix in this case. In
             // coefficient form that is evaluation on a smaller subgroup, so
@@ -764,7 +762,7 @@ where
     ///
     /// The retained matrix contains coefficients of `f(GENERATOR * X)` in
     /// natural degree order. Evaluating it at `point / GENERATOR` therefore
-    /// yields `f(point)`. Horner accumulators remain behind a zeroizing owner;
+    /// yields `f(point)`. Column sums remain behind a zeroizing owner;
     /// only the completed PCS claims are copied into ordinary proof metadata.
     fn evaluate_coefficients_at_point_secret<Challenge>(
         coefficients: &SecretProverData<RowMajorMatrix<Val>>,
@@ -790,30 +788,41 @@ where
         let mut accumulators = SecretProverData::new(accumulator_values);
         let evaluation_point = point * Val::GENERATOR.inverse();
 
-        // The powers of the disclosed point are public. Each column is then
-        // `sum_i c_i * x^i`, a base-by-extension product per coefficient
-        // rather than an extension product per Horner step, and blocks of
-        // columns are summed in parallel.
+        // Only the powers of the disclosed point are public. Keep one
+        // iterator across windows so each coefficient gets its original
+        // exponent even when the matrix is taller than the scratch buffer.
+        let window_height = height.min(EVALUATION_POWER_WINDOW);
+        let window_len = window_height
+            .checked_mul(width)
+            .ok_or(SecretMatrixError::DimensionOverflow)?;
         let mut powers = Vec::new();
         powers
-            .try_reserve_exact(height)
+            .try_reserve_exact(window_height)
             .map_err(|_| SecretMatrixError::AllocationFailed)?;
-        powers.extend(evaluation_point.powers().take(height));
-        let rows = coefficients.values.chunks_exact(width);
-        accumulators
-            .par_chunks_mut(EVALUATION_COLUMN_BLOCK)
-            .enumerate()
-            .for_each(|(block, block_accumulators)| {
-                let start = block * EVALUATION_COLUMN_BLOCK;
-                let end = start + block_accumulators.len();
-                for (row, &power) in rows.clone().zip(&powers) {
-                    for (accumulator, &coefficient) in
-                        block_accumulators.iter_mut().zip(&row[start..end])
-                    {
-                        *accumulator += power * coefficient;
+        let mut stream = evaluation_point.powers();
+        for window in coefficients.values.chunks(window_len) {
+            let rows = window.chunks_exact(width);
+            powers.clear();
+            powers.extend(stream.by_ref().take(rows.len()));
+            accumulators
+                .par_chunks_mut(EVALUATION_COLUMN_BLOCK)
+                .enumerate()
+                .try_for_each(|(block, sums)| {
+                    let start = block
+                        .checked_mul(EVALUATION_COLUMN_BLOCK)
+                        .ok_or(SecretMatrixError::DimensionOverflow)?;
+                    let end = start
+                        .checked_add(sums.len())
+                        .ok_or(SecretMatrixError::DimensionOverflow)?;
+                    for (row, &power) in rows.clone().zip(&powers) {
+                        let columns = row.get(start..end).ok_or(SecretMatrixError::InvalidShape)?;
+                        for (sum, &coefficient) in sums.iter_mut().zip(columns) {
+                            *sum += power * coefficient;
+                        }
                     }
-                }
-            });
+                    Ok::<_, SecretMatrixError>(())
+                })?;
+        }
 
         let mut disclosed = Vec::new();
         disclosed
@@ -1503,6 +1512,8 @@ where
             if domain.size() != matrix.height() {
                 return Err(SecretFriCommitError::DomainHeightMismatch);
             }
+            p3_dft::checked_secret_lde_height::<Val>(matrix.height(), self.fri.log_blowup)
+                .map_err(SecretFriCommitError::Dft)?;
         }
 
         let mut ldes = Vec::new();
@@ -1559,8 +1570,6 @@ where
         evaluations: Vec<(Self::Domain, SecretProverData<RowMajorMatrix<Val>>)>,
     ) -> Result<(Self::Commitment, SecretProverData<Self::SecretData>), Self::SecretCommitError>
     {
-        let blowup_shift = u32::try_from(self.fri.log_blowup)
-            .map_err(|_| SecretFriCommitError::Dft(SecretDftError::SizeOverflow))?;
         let mut dimensions = Vec::new();
         dimensions
             .try_reserve_exact(evaluations.len())
@@ -1572,10 +1581,9 @@ where
             if domain.size() != matrix.height() {
                 return Err(SecretFriCommitError::DomainHeightMismatch);
             }
-            let height = matrix
-                .height()
-                .checked_shl(blowup_shift)
-                .ok_or(SecretFriCommitError::Dft(SecretDftError::SizeOverflow))?;
+            let height =
+                p3_dft::checked_secret_lde_height::<Val>(matrix.height(), self.fri.log_blowup)
+                    .map_err(SecretFriCommitError::Dft)?;
             dimensions.push(Dimensions {
                 width: matrix.width,
                 height,
@@ -1600,7 +1608,10 @@ where
                 .map_err(SecretFriCommitError::Dft)?;
             let width = matrix.width;
             for start in (0..width).step_by(LDE_COLUMN_BLOCK) {
-                let end = start.saturating_add(LDE_COLUMN_BLOCK).min(width);
+                let end = start
+                    .checked_add(LDE_COLUMN_BLOCK)
+                    .ok_or(SecretMatrixError::DimensionOverflow)?
+                    .min(width);
                 let block = self
                     .dft
                     .recompute_coset_lde_columns_secret(&matrix, start..end, self.fri.log_blowup)
@@ -1773,11 +1784,6 @@ where
             })?;
         }
 
-        let log_blowup = u32::try_from(self.fri.log_blowup).map_err(|_| {
-            SecretGeneratedQuotientCommitError::Commitment(SecretFriCommitError::Dft(
-                SecretDftError::SizeOverflow,
-            ))
-        })?;
         let mut lde_dimensions = Vec::new();
         lde_dimensions
             .try_reserve_exact(total_chunks)
@@ -1788,11 +1794,13 @@ where
             })?;
         for plan in &plans {
             let rows_per_chunk = plan.domain().size() / plan.num_chunks();
-            let lde_height = rows_per_chunk.checked_shl(log_blowup).ok_or_else(|| {
-                SecretGeneratedQuotientCommitError::Commitment(SecretFriCommitError::Dft(
-                    SecretDftError::SizeOverflow,
-                ))
-            })?;
+            let lde_height =
+                p3_dft::checked_secret_lde_height::<Val>(rows_per_chunk, self.fri.log_blowup)
+                    .map_err(|error| {
+                        SecretGeneratedQuotientCommitError::Commitment(SecretFriCommitError::Dft(
+                            error,
+                        ))
+                    })?;
             for _ in 0..plan.num_chunks() {
                 lde_dimensions.push(Dimensions {
                     width: plan.width(),
@@ -1996,11 +2004,6 @@ where
             })?;
         }
 
-        let log_blowup = u32::try_from(self.fri.log_blowup).map_err(|_| {
-            SecretGeneratedQuotientCommitError::Commitment(SecretFriCommitError::Dft(
-                SecretDftError::SizeOverflow,
-            ))
-        })?;
         let mut lde_dimensions = Vec::new();
         lde_dimensions
             .try_reserve_exact(total_chunks)
@@ -2011,11 +2014,13 @@ where
             })?;
         for plan in &plans {
             let rows_per_chunk = plan.domain().size() / plan.num_chunks();
-            let lde_height = rows_per_chunk.checked_shl(log_blowup).ok_or_else(|| {
-                SecretGeneratedQuotientCommitError::Commitment(SecretFriCommitError::Dft(
-                    SecretDftError::SizeOverflow,
-                ))
-            })?;
+            let lde_height =
+                p3_dft::checked_secret_lde_height::<Val>(rows_per_chunk, self.fri.log_blowup)
+                    .map_err(|error| {
+                        SecretGeneratedQuotientCommitError::Commitment(SecretFriCommitError::Dft(
+                            error,
+                        ))
+                    })?;
             for _ in 0..plan.num_chunks() {
                 lde_dimensions.push(Dimensions {
                     width: plan.width(),
@@ -2890,15 +2895,16 @@ where
                                 .get(matrix_index)
                                 .ok_or(FriProverError::OpeningRequestShapeMismatch)?;
                             let width = coefficients.width;
-                            let height = coefficients
-                                .height()
-                                .checked_shl(
-                                    u32::try_from(self.fri.log_blowup)
-                                        .map_err(|_| SecretMatrixError::DimensionOverflow)?,
-                                )
-                                .ok_or(SecretMatrixError::DimensionOverflow)?;
+                            let height = p3_dft::checked_secret_lde_height::<Val>(
+                                coefficients.height(),
+                                self.fri.log_blowup,
+                            )
+                            .map_err(SecretFriCommitError::Dft)?;
                             for start in (0..width).step_by(LDE_COLUMN_BLOCK) {
-                                let end = start.saturating_add(LDE_COLUMN_BLOCK).min(width);
+                                let end = start
+                                    .checked_add(LDE_COLUMN_BLOCK)
+                                    .ok_or(SecretMatrixError::DimensionOverflow)?
+                                    .min(width);
                                 let block = self.recompute_lde_columns_secret(
                                     prover_data,
                                     matrix_index,
@@ -3332,7 +3338,8 @@ where
     const ZK: bool = false;
 
     fn log_max_trace_height(&self) -> usize {
-        Val::TWO_ADICITY
+        // The committed LDE must still fit in a subgroup of the base field.
+        Val::TWO_ADICITY.saturating_sub(self.fri.log_blowup)
     }
 
     fn log_min_trace_height(&self) -> usize {
@@ -4070,6 +4077,29 @@ mod tests {
 
     #[cfg(feature = "secret-memory")]
     #[test]
+    fn guarded_coefficient_opening_preserves_exponents_across_power_windows() {
+        const WIDTH: usize = EVALUATION_COLUMN_BLOCK + 1;
+        const HEIGHT: usize = 2 * EVALUATION_POWER_WINDOW;
+        let mut rng = SmallRng::seed_from_u64(10);
+        let coefficients =
+            SecretProverData::new(RowMajorMatrix::<F>::rand(&mut rng, HEIGHT, WIDTH));
+        let point = <EF as p3_field::BasedVectorSpace<F>>::from_basis_coefficients_fn(|index| {
+            F::from_usize(index + 1)
+        });
+        let x = point * F::GENERATOR.inverse();
+        let mut expected = vec![EF::ZERO; WIDTH];
+        for row in coefficients.row_slices().rev() {
+            for (value, &coefficient) in expected.iter_mut().zip(row) {
+                *value = *value * x + coefficient;
+            }
+        }
+        let actual =
+            SecretCommitPcs::evaluate_coefficients_at_point_secret(&coefficients, point).unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[cfg(feature = "secret-memory")]
+    #[test]
     fn guarded_coefficient_opening_matches_interpolation_across_column_blocks() {
         // Two full column blocks and a partial one, at extension-field points.
         const DOMAIN_SIZE: usize = 16;
@@ -4119,7 +4149,9 @@ mod tests {
             <SecretCommitPcs as Pcs<EF, Challenger>>::natural_domain_for_degree(&pcs, DOMAIN_SIZE);
 
         let mut trace_rng = SmallRng::seed_from_u64(0x4755_4152_4445_4450);
-        let matrices = [2, 3]
+        // Follow a partial final block with another matrix so a reset of
+        // the reduction powers would change the proof and challenger.
+        let matrices = [2 * LDE_COLUMN_BLOCK + 3, 2]
             .map(|width| RowMajorMatrix::<F>::rand_nonzero(&mut trace_rng, DOMAIN_SIZE, width));
         let (ordinary_commitment, ordinary_data) =
             <SecretCommitPcs as Pcs<EF, Challenger>>::commit(

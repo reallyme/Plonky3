@@ -9,6 +9,33 @@ use thiserror::Error;
 
 use crate::StarkTranscriptFailure;
 
+/// Invalid inputs to batch preparation, before committing preprocessing.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
+pub enum BatchPreparationErrorReason {
+    /// AIRs, degrees, and lookup budgets must be aligned.
+    #[error("batch metadata counts differ")]
+    InputCountMismatch,
+    /// A base or extended trace height is invalid for the PCS.
+    #[error("unsupported trace height for air {air}")]
+    InvalidTraceHeight { air: usize },
+    /// Preprocessed columns must cover the base trace exactly.
+    #[error("invalid preprocessing dimensions for air {air}")]
+    InvalidPreprocessing { air: usize },
+    /// One AIR has inconsistent tuples or unrepresentable lookup weights.
+    #[error("invalid lookup declaration for air {air}")]
+    InvalidLookup { air: usize },
+    /// A shared bus must have a single payload width across the batch.
+    #[error("inconsistent lookup bus widths")]
+    BusWidthMismatch,
+    /// The quotient degree cannot be expressed by the requested packing.
+    #[error("invalid quotient sizing for air {air}")]
+    InvalidQuotientSize { air: usize },
+    /// A packing override would exceed the PCS rate budget.
+    #[error("lookup packing exceeds the PCS blowup for air {air}")]
+    LookupBudgetExceeded { air: usize },
+}
+
 /// A recoverable failure during proof generation.
 ///
 /// The prover returns it instead of emitting a partial proof.
@@ -18,6 +45,9 @@ pub enum ProvingError<E> {
     /// The backend error, annotated with the failing proving phase.
     #[error("PCS {phase} failed: {source:?}")]
     Pcs { phase: &'static str, source: E },
+    /// The batch metadata could not be derived safely.
+    #[error(transparent)]
+    BatchPreparation(#[from] BatchPreparationErrorReason),
     /// A batch prover was given no instances.
     ///
     /// A batch commitment needs at least one matrix, so there is nothing to prove.

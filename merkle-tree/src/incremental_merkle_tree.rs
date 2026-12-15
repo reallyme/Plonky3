@@ -385,6 +385,9 @@ where
     /// the whole matrix at once. Blocks must start where the previous block
     /// of the matrix ended, and no other matrix of the same height may be
     /// absorbed until its last column has been.
+    ///
+    /// A missing row during absorption invalidates the stream. Discard the
+    /// builder on this error, since other rows may already have advanced.
     pub fn try_absorb_columns_at<M>(
         &mut self,
         matrix_index: usize,
@@ -447,9 +450,12 @@ where
                 }
             }
         }
-        let states = group
+        // Keep the vector allocation stable, but restore its owner only after
+        // the whole block succeeds. An error or unwind can leave some rows
+        // advanced. Retrying those states would hash a prefix twice.
+        let mut states = group
             .states
-            .as_mut()
+            .take()
             .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
         // Each row has its own sponge state, so rows are absorbed in parallel.
         let hash = self.hash;
@@ -472,6 +478,7 @@ where
         *absorbed_columns = column_end;
         if column_end < expected.width {
             group.open_matrix = Some(matrix_index);
+            group.states = Some(states);
             return Ok(());
         }
         group.open_matrix = None;
@@ -484,17 +491,18 @@ where
             return Err(MerkleTreeError::MalformedAuthenticationData);
         }
         if group.absorbed_matrices == group.expected_matrices {
-            let states = group
-                .states
-                .take()
-                .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
             let padded_height = try_padded_len(group.height, N)?;
             let mut digests = try_default_digest_layer::<W, DIGEST_ELEMS>(padded_height)?;
+            // Moving inline sponge states out of the vector would leave
+            // their original backing storage untouched by the destructor.
             digests
                 .par_iter_mut()
-                .zip(states)
-                .for_each(|(digest, state)| *digest = hash.finalize_hash(state));
+                .zip(states.par_iter_mut())
+                .for_each(|(digest, state)| *digest = hash.finalize_hash_in_place(state));
+            drop(states);
             group.digests = Some(digests);
+        } else {
+            group.states = Some(states);
         }
 
         group.last_matrix_index = Some(matrix_index);
@@ -707,21 +715,28 @@ mod tests {
         {
             let mut state = self.begin_hash();
             self.absorb(&mut state, input);
-            self.finalize_hash(state)
+            self.finalize_hash_in_place(&mut state)
         }
     }
 
     impl IncrementalCryptographicHasher<BabyBear, [BabyBear; DIGEST_ELEMS]> for TestHasher {
-        type State = Zeroizing<[BabyBear; 3]>;
+        type State = Zeroizing<([BabyBear; 3], usize)>;
 
         fn begin_hash(&self) -> Self::State {
-            Zeroizing::new([BabyBear::ZERO; 3])
+            Zeroizing::new(([BabyBear::ZERO; 3], 0))
         }
 
         fn absorb<I>(&self, state: &mut Self::State, input: I)
         where
             I: IntoIterator<Item = BabyBear>,
         {
+            // Pin the allocation containing the first absorbed witness.
+            let address = core::ptr::from_ref(&state.0).addr();
+            if state.1 == 0 {
+                state.1 = address;
+            }
+            assert_eq!(state.1, address);
+            let state = &mut state.0;
             for value in input {
                 state[0] += value;
                 state[1] = state[1] * BabyBear::from_u8(7) + value;
@@ -729,7 +744,9 @@ mod tests {
             }
         }
 
-        fn finalize_hash(&self, state: Self::State) -> [BabyBear; DIGEST_ELEMS] {
+        fn finalize_hash_in_place(&self, state: &mut Self::State) -> [BabyBear; DIGEST_ELEMS] {
+            assert_eq!(state.1, core::ptr::from_ref(&state.0).addr());
+            let state = &state.0;
             [state[0] + state[2], state[1]]
         }
     }
@@ -857,6 +874,47 @@ mod tests {
         let streamed = builder.try_finish().expect("complete stream");
 
         assert_eq!(streamed.digest_layers, canonical.digest_layers);
+    }
+
+    #[test]
+    fn unavailable_row_invalidates_partial_hashes_and_prevents_retry() {
+        struct MissingRow;
+        impl Matrix<BabyBear> for MissingRow {
+            fn width(&self) -> usize {
+                1
+            }
+            fn height(&self) -> usize {
+                4
+            }
+            fn row(
+                &self,
+                row: usize,
+            ) -> Option<
+                impl IntoIterator<
+                    Item = BabyBear,
+                    IntoIter = impl Iterator<Item = BabyBear> + Send + Sync,
+                >,
+            > {
+                (row < 3).then_some([BabyBear::ONE])
+            }
+        }
+        let mut builder =
+            IncrementalMerkleTreeBuilder::<
+                BabyBear,
+                BabyBear,
+                TestHasher,
+                TestCompress,
+                2,
+                DIGEST_ELEMS,
+            >::try_new(&TestHasher, &TestCompress, vec![MissingRow.dimensions()])
+            .unwrap();
+        assert!(matches!(
+            builder.try_absorb_matrix(&MissingRow),
+            Err(super::MerkleTreeError::StreamedRowUnavailable { matrix: 0, row: 3 })
+        ));
+        assert!(builder.groups[0].states.is_none());
+        assert!(builder.try_absorb_matrix(&matrix(4, 1, 1)).is_err());
+        assert!(builder.try_finish().is_err());
     }
 
     #[test]

@@ -14,6 +14,15 @@ The ordinary prover remains the default. A secret-memory prover is a distinct
 capability whose types preserve erasure ownership across every allocation that
 can contain a witness or a value derived from one.
 
+## Privacy limitation for batch lookups
+
+Do not rely on hiding FRI to protect private lookup values shared across
+AIRs. Both batch provers currently publish each AIR's unmasked LogUp sum
+in `BatchProof::lookup_terminals`. These values can reveal information
+about the witness even after every temporary buffer has been erased.
+This also applies to prepared batches. See
+[upstream issue #2590](https://github.com/Plonky3/Plonky3/issues/2590).
+
 ## Data classification
 
 | Class | Examples | Erasure requirement |
@@ -175,9 +184,12 @@ is not itself an erasure guarantee.
 
 The guarded two-adic PCS exposes this lifecycle separately as
 `SecretDetachedPcsCommitter`. It validates the complete batch geometry before
-starting commitment construction, then creates, bit-reverses, and absorbs one
-LDE at a time. Only compact coefficient owners and authentication-only MMCS
-state survive the handoff. The hiding wrapper preserves its canonical masking
+starting commitment construction, then creates, bit-reverses, and absorbs
+up to 64 columns of one LDE at a time. Incremental hashers implement
+`finalize_hash_in_place` so row states stay in their original vector until
+their destructors erase them. A missing row during absorption invalidates
+the stream because some rows may already have advanced. Only compact
+coefficient owners and authentication-only MMCS state survive the handoff. The hiding wrapper preserves its canonical masking
 layout and random draw order while masking, transforming, and absorbing one
 source matrix before advancing to the next. It preflights every source/domain
 pair before the masking RNG advances. The end-to-end batch prover uses this
@@ -235,6 +247,14 @@ observer receives only the phase identifier and instance index; no witness,
 public-input, commitment, challenge, or proof value crosses the boundary. The
 ordinary entry point installs a no-op observer, so diagnostics remain opt-in
 and cannot alter transcript bytes or error behavior.
+
+`PreparedBatch::new` binds the ordered AIRs and their extended trace heights.
+The PCS height limit includes the FRI blowup. Preprocessing must match the
+base height and declared width. Pass references from `prepared.airs()` to
+`prove_batch_secret_prepared`. The prover rejects independently constructed
+AIRs because cached lookups and preprocessing depend on their identities.
+`verify_batch_prepared` rejects a different height even when the AIR has no
+preprocessed columns. Prepare new data for different AIRs or heights.
 
 `p3-batch-stark` exposes a narrower `prove_batch_guarded_inputs` staging API.
 It consumes source traces held by `SecretProverData`, then explicitly erases and
@@ -315,13 +335,14 @@ the same quotient reducer between ordinary and guarded paths. The guarded path
 validates every dimension, point, denominator table, and retained blowup before
 changing prover state. It then moves each private Merkle commitment to
 authentication-only state and evaluates disclosed claims directly from the
-compact natural-order coefficients with guarded Horner accumulators. Retained
-coefficients represent `f(GENERATOR * X)`, so evaluation at
+compact natural-order coefficients with guarded sums per column. A reusable
+window holds at most 1,024 powers of the public evaluation point. The power
+sequence continues across windows. Retained coefficients represent `f(GENERATOR * X)`, so evaluation at
 `point / GENERATOR` is exactly `f(point)` and requires no full-LDE
 reconstruction. Independent coset interpolation and complete ordinary-proof
 parity tests pin that convention. Opening-quotient reduction subsequently
-rebuilds, reduces, and erases one private LDE matrix at a time; selected input
-rows remain deferred until Fiat-Shamir fixes the query indices. The ordinary
+rebuilds, reduces, and erases up to 64 columns of a private LDE at a time.
+Selected input rows remain deferred until Fiat-Shamir fixes the query indices. The ordinary
 opening contract suites for BabyBear and Mersenne-31 exercise the shared logic
 across single, multiple, equal-height, mixed-height, reversed-order, and
 high-arity commitments.
@@ -359,13 +380,13 @@ verify that the input-opening callback cannot run before query selection is
 complete.
 
 The guarded two-adic PCS opening path now composes that driver with direct
-coefficient opening, matrix-scoped opening-quotient reduction, and the
-detachable input-opening bridge. Horner accumulators and every reduced quotient
+coefficient opening, column-wise opening-quotient reduction, and the
+detachable input-opening bridge. Column sums and every reduced quotient
 codeword are placed under erasure ownership before their first secret-derived
 write. Full private value leaves are detached before disclosed claims or
-reduced codewords are allocated. Each temporary complete LDE is reconstructed
-under a zeroizing owner, reduced, and dropped before the next private matrix is
-rebuilt. The deferred callback later reconstructs and authenticates only
+reduced codewords are allocated. Each temporary block of LDE columns is
+reconstructed under a zeroizing owner, reduced, and dropped before the next
+block is rebuilt. The deferred callback later reconstructs and authenticates only
 transcript-selected rows, then erases compact retained coefficients. Typed
 failures distinguish detachment from post-detachment reconstruction and abort
 the outer PCS transcript before guarded storage unwinds. Tests prove parity

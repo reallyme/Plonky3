@@ -522,32 +522,21 @@ fn test_degree_bits_too_large_rejected() {
     // Produce a legitimate proof, then tamper with the degree_bits field.
     let mut proof = prove(&config, &FibonacciAir {}, trace, &pis).unwrap();
 
-    // Mutation: set degree_bits to exactly the bit width of usize, the
-    // smallest value that overflows:
-    //
-    //     degree_bits = 64  (on 64-bit)
-    //     1_usize << 64  →  shift overflow  →  must be caught
-    proof.degree_bits = usize::BITS as usize;
-
-    // Verification must fail deterministically, not panic.
-    let err = verify(&config, &FibonacciAir {}, &proof, &pis)
-        .expect_err("verification should reject oversized degree_bits");
-
-    // Verify the error carries the correct diagnostic fields.
-    // Unlike batch-stark, uni-stark has a single AIR so `air` is None.
-    //
-    //   - air: None              — uni-stark doesn't index by AIR
-    //   - maximum: TWO_ADICITY   — largest degree supported by the PCS
-    //   - got: BITS              — the tampered value we injected (64)
-    match err {
-        p3_uni_stark::VerificationError::InvalidProofShape(
-            InvalidProofShapeError::DegreeBitsTooLarge { air, maximum, got },
-        ) => {
-            assert_eq!(air, None);
-            assert_eq!(maximum, BabyBear::TWO_ADICITY);
-            assert_eq!(got, usize::BITS as usize);
-        }
-        _ => panic!("unexpected error: {err:?}"),
+    // A domain may fit both the word size and the base field but leave
+    // insufficient room for this configuration's two FRI blowup bits.
+    let maximum = BabyBear::TWO_ADICITY - 2;
+    for claimed_bits in [maximum + 1, usize::try_from(usize::BITS).unwrap()] {
+        proof.degree_bits = claimed_bits;
+        assert!(matches!(
+            verify(&config, &FibonacciAir {}, &proof, &pis),
+            Err(p3_uni_stark::VerificationError::InvalidProofShape(
+                InvalidProofShapeError::DegreeBitsTooLarge {
+                    air: None,
+                    maximum: bound,
+                    got,
+                },
+            )) if bound == maximum && got == claimed_bits
+        ));
     }
 }
 

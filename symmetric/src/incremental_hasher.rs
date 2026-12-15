@@ -31,8 +31,16 @@ pub trait IncrementalCryptographicHasher<Item: Clone, Out>: CryptographicHasher<
     where
         I: IntoIterator<Item = Item>;
 
-    /// Finalize the digest and consume the secret-bearing state.
-    fn finalize_hash(&self, state: Self::State) -> Out;
+    /// Finalize without moving the state out of its zeroizing storage.
+    ///
+    /// Do not absorb into or finalize this state again. Drop it in place
+    /// immediately after extracting the digest so the original bytes are erased.
+    fn finalize_hash_in_place(&self, state: &mut Self::State) -> Out;
+
+    /// Finalize a standalone state and erase it on return.
+    fn finalize_hash(&self, mut state: Self::State) -> Out {
+        self.finalize_hash_in_place(&mut state)
+    }
 }
 
 #[cfg(test)]
@@ -70,7 +78,7 @@ mod tests {
             state.extend(input);
         }
 
-        fn finalize_hash(&self, state: Self::State) -> [u8; 2] {
+        fn finalize_hash_in_place(&self, state: &mut Self::State) -> [u8; 2] {
             fold(state.iter().copied())
         }
     }

@@ -28,7 +28,7 @@ use crate::common::CommonData;
 use crate::config::{Challenge, Commitment, Domain, PcsError, StarkGenericConfig as SGC, Val};
 use crate::error::BatchVerificationError;
 use crate::folder::VerifierConstraintFolderWithLookups;
-use crate::prepared::{PreparedBatch, QuotientShape, prepared_log_num_quotient_chunks};
+use crate::prepared::{PreparedBatch, QuotientShape};
 use crate::proof::{BatchCommitments, BatchOpenedValues, BatchProof};
 use crate::symbolic::evaluate_constraints;
 use crate::transcript::{BatchShape, BatchVerifierTranscript};
@@ -485,11 +485,9 @@ where
 
 /// Verifies a batch proof of a [`PreparedBatch`]'s AIRs.
 ///
-/// This is [`verify_batch`] over the prepared AIRs and batch data, except
-/// that each AIR's quotient sizing and next-row check come from the
-/// preparation instead of being derived again by symbolic evaluation. An
-/// instance whose proof claims a trace degree other than the prepared one is
-/// sized by symbolic evaluation, exactly as [`verify_batch`] sizes it.
+/// Every claimed degree must match the preparation, including for AIRs
+/// without preprocessing. This lets the verifier reuse quotient sizing and
+/// next-row checks for the exact statement the caller chose to verify.
 pub fn verify_batch_prepared<SC, A>(
     config: &SC,
     prepared: &PreparedBatch<SC, A>,
@@ -615,37 +613,40 @@ where
         };
         // A prepared batch already ran this symbolic evaluation for this
         // AIR and base degree, including the next-row check.
-        let log_num_chunks =
-            if let Some(log_num_chunks) = prepared_log_num_quotient_chunks(shapes, i, base_db) {
-                log_num_chunks
-            } else {
-                // The same symbolic evaluation checks the next-row declaration.
-                // Why: with an empty declaration the next row is never opened, and the constraints fold zeros for it.
-                // An AIR reading such a row would otherwise fail as an opaque evaluation mismatch.
-                let constraints = info_span!("infer log of constraint degree", air_idx = i)
-                    .in_scope(|| {
-                        let evaluated = evaluate_constraints::<_, SC::Challenge, A, _>(
-                            air,
-                            layout,
-                            &all_lookups[i],
-                            &lookup_gadget,
-                        );
-                        AirConstraints::new(air, evaluated)
-                    });
-                constraints.check_next_row_reads().map_err(
-                    |UndeclaredNextRowRead { trace, column }| {
-                        VerificationError::UndeclaredNextRowRead {
-                            air: Some(i),
-                            trace,
-                            column,
-                        }
-                    },
-                )?;
-                constraints.log_num_quotient_chunks(
-                    pcs.natural_domain_for_degree(1usize << base_db),
-                    config.is_zk(),
-                )
-            };
+        let log_num_chunks = if let Some(shapes) = shapes {
+            shapes
+                .get(i)
+                .filter(|shape| shape.base_degree_bits == base_db)
+                .ok_or(BatchVerificationError::PreparedDegreeMismatch { air: i })?
+                .log_num_quotient_chunks
+        } else {
+            // The same symbolic evaluation checks the next-row declaration.
+            // Why: with an empty declaration the next row is never opened, and the constraints fold zeros for it.
+            // An AIR reading such a row would otherwise fail as an opaque evaluation mismatch.
+            let constraints =
+                info_span!("infer log of constraint degree", air_idx = i).in_scope(|| {
+                    let evaluated = evaluate_constraints::<_, SC::Challenge, A, _>(
+                        air,
+                        layout,
+                        &all_lookups[i],
+                        &lookup_gadget,
+                    );
+                    AirConstraints::new(air, evaluated)
+                });
+            constraints.check_next_row_reads().map_err(
+                |UndeclaredNextRowRead { trace, column }| {
+                    VerificationError::UndeclaredNextRowRead {
+                        air: Some(i),
+                        trace,
+                        column,
+                    }
+                },
+            )?;
+            constraints.log_num_quotient_chunks(
+                pcs.natural_domain_for_degree(1usize << base_db),
+                config.is_zk(),
+            )
+        };
         log_num_quotient_chunks.push(log_num_chunks);
 
         let (_, n_chunks) =
