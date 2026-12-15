@@ -18,7 +18,7 @@ use p3_air::Air;
 use p3_air::symbolic::{AirLayout, SymbolicExpressionExt};
 use p3_commit::{Pcs, PolynomialSpace, UnivariateStarkPcs};
 use p3_field::{Algebra, BasedVectorSpace};
-use p3_lookup::{InteractionSymbolicBuilder, LogUpGadget, Lookups};
+use p3_lookup::{InteractionSymbolicBuilder, Kind, LogUpGadget, Lookups};
 use p3_matrix::Matrix;
 use p3_uni_stark::{BatchPreparationErrorReason as Reason, Val, validate_degree_bits};
 use p3_util::{checked_pow2, log2_strict_usize};
@@ -114,6 +114,28 @@ impl<SC: SGC> CommonData<SC> {
             preprocessed,
             lookups,
         }
+    }
+
+    /// A valid local lookup balances within its own instance. With global
+    /// lookups in only one instance, the batch sum forces its terminal to
+    /// zero too. Two global participants can have nonzero cancelling sums.
+    ///
+    /// Decide from public layout alone. Inspecting the actual sums would
+    /// make the decision to emit a proof depend on private data. Reject
+    /// conservatively even when the buses differ or payloads are public.
+    pub(crate) fn check_lookup_privacy(&self) -> Result<(), Reason> {
+        if !SC::Pcs::ZK {
+            return Ok(());
+        }
+        let mut global_instances = self.lookups.iter().filter(|lookups| {
+            lookups
+                .iter()
+                .any(|lookup| matches!(lookup.kind, Kind::Global(_)))
+        });
+        if global_instances.nth(1).is_some() {
+            return Err(Reason::UnmaskedLookupTerminals);
+        }
+        Ok(())
     }
 
     /// Create [`CommonData`] with no preprocessed columns or lookups.

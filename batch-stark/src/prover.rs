@@ -171,6 +171,9 @@ where
     /// AIRs, traces, public values, or cached lookup metadata are misaligned.
     #[error("guarded batch prover input counts are inconsistent")]
     InputCountMismatch,
+    /// The public layout is incompatible with the requested proving mode.
+    #[error(transparent)]
+    BatchPreparation(#[from] crate::BatchPreparationErrorReason),
     /// A guarded instance did not borrow the prepared AIR at this position.
     #[error("air {air} differs from the prepared instance")]
     PreparedAirMismatch { air: usize },
@@ -868,6 +871,8 @@ mod guarded_trace_tests {
 /// No partial proof is ever emitted.
 ///
 /// - An empty list of instances is rejected up front as an empty batch.
+/// - A hiding PCS cannot protect the published lookup sums when two or more
+///   instances declare global interactions. Such batches are rejected.
 /// - Configuration or disclosure-budget failures return the PCS error with its proving phase.
 #[instrument(skip_all)]
 pub fn prove_batch<
@@ -972,6 +977,10 @@ where
 /// material. Main traces, lookup permutation traces, quotient evaluations,
 /// quotient LDEs, optional hiding polynomials, and private opening rounds use
 /// the guarded PCS capabilities throughout.
+///
+/// As in [`prove_batch`], a hiding PCS with global lookups in multiple
+/// instances is rejected before witness commitment. This also applies to
+/// the prepared and observer entry points.
 #[cfg(feature = "secret-memory")]
 #[instrument(skip_all)]
 pub fn prove_batch_secret<
@@ -1157,6 +1166,7 @@ where
     if common.lookups.len() != num_instances {
         return Err(Error::<SC>::InputCountMismatch);
     }
+    common.check_lookup_privacy()?;
     if let Some(global) = &common.preprocessed {
         if global.instances.len() != num_instances
             || global.matrix_to_instance.len()
@@ -2140,6 +2150,7 @@ where
     );
 
     let common = &prover_data.common;
+    common.check_lookup_privacy()?;
     // TODO: Extend if additional lookup gadgets are added.
     let lookup_gadget = LogUpGadget::new();
 

@@ -16,12 +16,19 @@ can contain a witness or a value derived from one.
 
 ## Privacy limitation for batch lookups
 
-Do not rely on hiding FRI to protect private lookup values shared across
-AIRs. Both batch provers currently publish each AIR's unmasked LogUp sum
-in `BatchProof::lookup_terminals`. These values can reveal information
-about the witness even after every temporary buffer has been erased.
-This also applies to prepared batches. See
-[upstream issue #2590](https://github.com/Plonky3/Plonky3/issues/2590).
+The current batch format publishes each AIR's unmasked LogUp sum.
+Two nonzero sums can cancel across AIRs while individually disclosing
+private data. Erasing temporary buffers cannot protect a published value.
+See [upstream issue #2590](https://github.com/Plonky3/Plonky3/issues/2590).
+
+With a hiding PCS, every batch prover rejects global interactions in two
+or more instances before committing the witness. This includes guarded
+inputs and prepared batches. The check uses public declarations, so it
+also rejects disjoint buses and public payloads. Local lookups remain
+available. Never retry a rejected private statement with hiding disabled.
+
+This restriction does not change proof encoding or verification. Previously
+issued proofs may still disclose private data even if verification succeeds.
 
 ## Data classification
 

@@ -28,6 +28,9 @@ pub enum BatchPreparationErrorReason {
     /// A shared bus must have a single payload width across the batch.
     #[error("inconsistent lookup bus widths")]
     BusWidthMismatch,
+    /// The current transcript publishes each AIR's unmasked lookup sum.
+    #[error("hiding batch cannot protect cross-instance lookup terminals")]
+    UnmaskedLookupTerminals,
     /// The quotient degree cannot be expressed by the requested packing.
     #[error("invalid quotient sizing for air {air}")]
     InvalidQuotientSize { air: usize },
