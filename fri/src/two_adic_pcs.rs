@@ -491,10 +491,11 @@ where
     }
 }
 
-/// Columns of a committed matrix rebuilt and reduced together when forming
-/// the FRI input. A multiple of every packing width.
+/// Columns of a guarded matrix whose extension exists at one time, when it
+/// is committed and when it is reduced into the FRI input. A multiple of
+/// every packing width.
 #[cfg(feature = "secret-memory")]
-const REDUCTION_COLUMN_BLOCK: usize = 64;
+pub(crate) const LDE_COLUMN_BLOCK: usize = 64;
 
 /// Columns summed by one task when evaluating retained coefficients at an
 /// opening point.
@@ -558,28 +559,8 @@ where
                 matrix_count,
             },
         )?;
-        let width = coefficients.width;
-        if width == 0
-            || columns.is_empty()
-            || columns.end > width
-            || !coefficients.values.len().is_multiple_of(width)
-        {
-            return Err(SecretMatrixError::InvalidShape.into());
-        }
-        let block_width = columns.len();
-        let block_len = (coefficients.values.len() / width)
-            .checked_mul(block_width)
-            .ok_or(SecretMatrixError::DimensionOverflow)?;
-        let mut values = Vec::new();
-        values
-            .try_reserve_exact(block_len)
-            .map_err(|_| SecretFriCommitError::AllocationFailed)?;
-        for row in coefficients.values.chunks_exact(width) {
-            values.extend_from_slice(&row[columns.clone()]);
-        }
-        let block = SecretProverData::new(RowMajorMatrix::new(values, block_width));
         self.dft
-            .recompute_coset_lde_secret(&block, self.fri.log_blowup)
+            .recompute_coset_lde_columns_secret(coefficients, columns, self.fri.log_blowup)
             .map_err(SecretFriCommitError::Dft)
     }
 
@@ -1612,13 +1593,23 @@ where
             .map_err(|_| SecretFriCommitError::AllocationFailed)?;
         for (domain, mut matrix) in evaluations {
             let shift = Val::GENERATOR / domain.shift();
-            let matrix_coefficients = self
-                .dft
-                .coset_lde_batch_secret_with_coefficients(&mut matrix, self.fri.log_blowup, shift)
+            // The matrix becomes its retained coefficients; its extension is
+            // then built and absorbed one block of columns at a time.
+            self.dft
+                .coset_coefficients_secret(&mut matrix, shift)
                 .map_err(SecretFriCommitError::Dft)?;
-            reverse_matrix_index_bits(&mut matrix);
-            stream.absorb(matrix).map_err(SecretFriCommitError::Mmcs)?;
-            coefficients.push(matrix_coefficients);
+            let width = matrix.width;
+            for start in (0..width).step_by(LDE_COLUMN_BLOCK) {
+                let end = start.saturating_add(LDE_COLUMN_BLOCK).min(width);
+                let block = self
+                    .dft
+                    .recompute_coset_lde_columns_secret(&matrix, start..end, self.fri.log_blowup)
+                    .map_err(SecretFriCommitError::Dft)?;
+                stream
+                    .absorb_columns(block, start)
+                    .map_err(SecretFriCommitError::Mmcs)?;
+            }
+            coefficients.push(matrix);
         }
 
         let detached = stream.finish().map_err(SecretFriCommitError::Mmcs)?;
@@ -2906,8 +2897,8 @@ where
                                         .map_err(|_| SecretMatrixError::DimensionOverflow)?,
                                 )
                                 .ok_or(SecretMatrixError::DimensionOverflow)?;
-                            for start in (0..width).step_by(REDUCTION_COLUMN_BLOCK) {
-                                let end = start.saturating_add(REDUCTION_COLUMN_BLOCK).min(width);
+                            for start in (0..width).step_by(LDE_COLUMN_BLOCK) {
+                                let end = start.saturating_add(LDE_COLUMN_BLOCK).min(width);
                                 let block = self.recompute_lde_columns_secret(
                                     prover_data,
                                     matrix_index,
@@ -3684,7 +3675,8 @@ mod tests {
         let permutation = Perm::new_from_rng_128(&mut permutation_rng);
         let domain =
             <SecretCommitPcs as Pcs<EF, Challenger>>::natural_domain_for_degree(&pcs, DOMAIN_SIZE);
-        let matrices = [2, 3].map(|width| {
+        // The widest matrix spans several column blocks and a partial one.
+        let matrices = [2, 3, 2 * crate::two_adic_pcs::LDE_COLUMN_BLOCK + 9].map(|width| {
             let value_count = DOMAIN_SIZE
                 .checked_mul(width)
                 .expect("fixed test dimensions must fit");
@@ -3732,13 +3724,7 @@ mod tests {
         let retained_zeta: EF = retained_challenger.sample_algebra_element();
         let retained_opening = <SecretCommitPcs as SecretPcsOpener<EF, Challenger>>::open_secret(
             &pcs,
-            vec![
-                (
-                    &mut retained_data,
-                    vec![vec![retained_zeta], vec![retained_zeta]],
-                )
-                    .into(),
-            ],
+            vec![(&mut retained_data, vec![vec![retained_zeta]; 3]).into()],
             &mut retained_challenger,
         )
         .expect("retained commitment opening must succeed");
@@ -3749,13 +3735,7 @@ mod tests {
         assert_eq!(detached_zeta, retained_zeta);
         let detached_opening = <SecretCommitPcs as SecretPcsOpener<EF, Challenger>>::open_secret(
             &pcs,
-            vec![
-                (
-                    &mut detached_data,
-                    vec![vec![detached_zeta], vec![detached_zeta]],
-                )
-                    .into(),
-            ],
+            vec![(&mut detached_data, vec![vec![detached_zeta]; 3]).into()],
             &mut detached_challenger,
         )
         .expect("detached commitment opening must succeed");

@@ -397,6 +397,48 @@ mod secret_memory_tests {
     }
 
     #[test]
+    fn coefficients_and_column_blocks_match_the_retained_lde() {
+        const HEIGHT: usize = 16;
+        const WIDTH: usize = 11;
+        const LOG_BLOWUP: usize = 2;
+        let dft = Radix2Bowers;
+        let input = RowMajorMatrix::new(
+            (0..HEIGHT * WIDTH)
+                .map(|i| BabyBear::from_usize(i.wrapping_mul(2_654_435_761) % 2_013_265_921))
+                .collect::<Vec<_>>(),
+            WIDTH,
+        );
+        let mut lde = ZeroizingMatrix::new(input.clone());
+        let retained = dft
+            .coset_lde_batch_secret_with_coefficients(&mut lde, LOG_BLOWUP, BabyBear::GENERATOR)
+            .expect("valid input must transform");
+        reverse_matrix_index_bits(&mut lde);
+
+        let mut coefficients = ZeroizingMatrix::new(input);
+        dft.coset_coefficients_secret(&mut coefficients, BabyBear::GENERATOR)
+            .expect("valid input must yield coefficients");
+        assert_eq!(coefficients.values, retained.values);
+
+        for (start, end) in [(0, 4), (4, 8), (8, 11), (3, 4)] {
+            let block = dft
+                .recompute_coset_lde_columns_secret(&coefficients, start..end, LOG_BLOWUP)
+                .expect("valid columns must rebuild");
+            assert_eq!(block.width, end - start);
+            for (block_row, lde_row) in block.row_slices().zip(lde.row_slices()) {
+                assert_eq!(block_row, &lde_row[start..end]);
+            }
+        }
+        assert!(matches!(
+            dft.recompute_coset_lde_columns_secret(&coefficients, 4..4, LOG_BLOWUP),
+            Err(SecretDftError::InvalidShape)
+        ));
+        assert!(matches!(
+            dft.recompute_coset_lde_columns_secret(&coefficients, 8..12, LOG_BLOWUP),
+            Err(SecretDftError::InvalidShape)
+        ));
+    }
+
+    #[test]
     fn complete_lde_reconstruction_rejects_malformed_coefficients() {
         let dft = Radix2Bowers;
         let zero_width = ZeroizingMatrix::new(RowMajorMatrix::new(Vec::<BabyBear>::new(), 0));

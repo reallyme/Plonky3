@@ -26,6 +26,9 @@ struct LeafGroup<State, W, const DIGEST_ELEMS: usize> {
     expected_matrices: usize,
     absorbed_matrices: usize,
     last_matrix_index: Option<usize>,
+    /// A matrix whose columns are only partly absorbed; no other matrix of
+    /// the group may be absorbed until it completes.
+    open_matrix: Option<usize>,
     states: Option<Vec<State>>,
     digests: Option<Vec<[W; DIGEST_ELEMS]>>,
 }
@@ -52,6 +55,7 @@ where
     groups: Vec<LeafGroup<H::State, W, DIGEST_ELEMS>>,
     arity_schedule: Vec<usize>,
     absorbed: Vec<bool>,
+    absorbed_columns: Vec<usize>,
     absorbed_matrices: usize,
     next_matrix: usize,
     _field: PhantomData<F>,
@@ -159,6 +163,16 @@ where
         self.try_absorb(matrix)
     }
 
+    fn absorb_columns(
+        &mut self,
+        mut block: SecretProverData<M>,
+        column_offset: usize,
+    ) -> Result<(), Self::Error> {
+        let result = self.tree.try_absorb_next_columns(column_offset, &*block);
+        zeroize::Zeroize::zeroize(&mut block);
+        result
+    }
+
     fn finish(
         self,
     ) -> Result<
@@ -264,6 +278,7 @@ where
                 expected_matrices,
                 absorbed_matrices: 0,
                 last_matrix_index: None,
+                open_matrix: None,
                 states: Some(states),
                 digests: None,
             });
@@ -274,6 +289,11 @@ where
             .try_reserve_exact(dimensions.len())
             .map_err(|_| MerkleTreeError::SecretAllocationFailed)?;
         absorbed.resize(dimensions.len(), false);
+        let mut absorbed_columns = Vec::new();
+        absorbed_columns
+            .try_reserve_exact(dimensions.len())
+            .map_err(|_| MerkleTreeError::SecretAllocationFailed)?;
+        absorbed_columns.resize(dimensions.len(), 0);
 
         Ok(Self {
             hash,
@@ -282,10 +302,31 @@ where
             groups,
             arity_schedule,
             absorbed,
+            absorbed_columns,
             absorbed_matrices: 0,
             next_matrix: 0,
             _field: PhantomData,
         })
+    }
+
+    /// Absorb a block of columns of the next matrix in declared order,
+    /// moving to the following matrix once its last column is absorbed.
+    pub fn try_absorb_next_columns<M>(
+        &mut self,
+        column_offset: usize,
+        block: &M,
+    ) -> Result<(), MerkleTreeError>
+    where
+        M: Matrix<F>,
+    {
+        let matrix_index = self.next_matrix;
+        self.try_absorb_columns_at(matrix_index, column_offset, block)?;
+        if self.absorbed.get(matrix_index).copied().unwrap_or(false) {
+            self.next_matrix = matrix_index
+                .checked_add(1)
+                .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
+        }
+        Ok(())
     }
 
     /// Absorb one matrix in the exact order declared at construction.
@@ -315,7 +356,7 @@ where
     where
         M: Matrix<F>,
     {
-        let expected = self.dimensions.get(matrix_index).ok_or(
+        let expected = *self.dimensions.get(matrix_index).ok_or(
             MerkleTreeError::StreamedMatrixCountMismatch {
                 expected: self.dimensions.len(),
                 got: matrix_index
@@ -324,7 +365,48 @@ where
             },
         )?;
         let actual = matrix.dimensions();
-        if actual != *expected {
+        if actual != expected {
+            return Err(MerkleTreeError::StreamedMatrixShapeMismatch {
+                matrix: matrix_index,
+                expected_width: expected.width,
+                expected_height: expected.height,
+                got_width: actual.width,
+                got_height: actual.height,
+            });
+        }
+        self.try_absorb_columns_at(matrix_index, 0, matrix)
+    }
+
+    /// Absorb columns `column_offset..column_offset + block.width()` of the
+    /// matrix at `matrix_index`.
+    ///
+    /// A matrix may arrive as consecutive column blocks: each row's hash
+    /// absorbs its columns in order, so the digests equal those of absorbing
+    /// the whole matrix at once. Blocks must start where the previous block
+    /// of the matrix ended, and no other matrix of the same height may be
+    /// absorbed until its last column has been.
+    pub fn try_absorb_columns_at<M>(
+        &mut self,
+        matrix_index: usize,
+        column_offset: usize,
+        block: &M,
+    ) -> Result<(), MerkleTreeError>
+    where
+        M: Matrix<F>,
+    {
+        let expected = *self.dimensions.get(matrix_index).ok_or(
+            MerkleTreeError::StreamedMatrixCountMismatch {
+                expected: self.dimensions.len(),
+                got: matrix_index
+                    .checked_add(1)
+                    .ok_or(MerkleTreeError::TreeGeometryOverflow)?,
+            },
+        )?;
+        let actual = block.dimensions();
+        let column_end = column_offset
+            .checked_add(actual.width)
+            .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
+        if actual.height != expected.height || actual.width == 0 || column_end > expected.width {
             return Err(MerkleTreeError::StreamedMatrixShapeMismatch {
                 matrix: matrix_index,
                 expected_width: expected.width,
@@ -334,11 +416,15 @@ where
             });
         }
 
-        let absorbed = self
+        let absorbed = *self
             .absorbed
+            .get(matrix_index)
+            .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
+        let absorbed_columns = self
+            .absorbed_columns
             .get_mut(matrix_index)
             .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
-        if *absorbed {
+        if absorbed || *absorbed_columns != column_offset {
             return Err(MerkleTreeError::MalformedAuthenticationData);
         }
 
@@ -347,11 +433,19 @@ where
             .iter_mut()
             .find(|group| group.height == expected.height)
             .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
-        if group
-            .last_matrix_index
-            .is_some_and(|last_index| matrix_index <= last_index)
-        {
-            return Err(MerkleTreeError::MalformedAuthenticationData);
+        match group.open_matrix {
+            Some(open) if open != matrix_index => {
+                return Err(MerkleTreeError::MalformedAuthenticationData);
+            }
+            Some(_) => {}
+            None => {
+                if group
+                    .last_matrix_index
+                    .is_some_and(|last_index| matrix_index <= last_index)
+                {
+                    return Err(MerkleTreeError::MalformedAuthenticationData);
+                }
+            }
         }
         let states = group
             .states
@@ -365,7 +459,7 @@ where
             .par_iter_mut()
             .enumerate()
             .try_for_each(|(row_index, state)| {
-                let row = matrix
+                let row = block
                     .row(row_index)
                     .ok_or(MerkleTreeError::StreamedRowUnavailable {
                         matrix: matrix_index,
@@ -374,6 +468,13 @@ where
                 hash.absorb(state, row);
                 Ok::<(), MerkleTreeError>(())
             })?;
+
+        *absorbed_columns = column_end;
+        if column_end < expected.width {
+            group.open_matrix = Some(matrix_index);
+            return Ok(());
+        }
+        group.open_matrix = None;
 
         group.absorbed_matrices = group
             .absorbed_matrices
@@ -397,6 +498,10 @@ where
         }
 
         group.last_matrix_index = Some(matrix_index);
+        let absorbed = self
+            .absorbed
+            .get_mut(matrix_index)
+            .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
         *absorbed = true;
         self.absorbed_matrices = self
             .absorbed_matrices
@@ -700,6 +805,102 @@ mod tests {
             .expect("valid dimensions");
 
         assert!(builder.try_absorb_matrix(&wrong).is_err());
+    }
+
+    fn columns(
+        matrix: &RowMajorMatrix<BabyBear>,
+        start: usize,
+        end: usize,
+    ) -> RowMajorMatrix<BabyBear> {
+        let values = matrix
+            .row_slices()
+            .flat_map(|row| row[start..end].to_vec())
+            .collect();
+        RowMajorMatrix::new(values, end - start)
+    }
+
+    #[test]
+    fn column_blocks_match_whole_matrices() {
+        let matrices = vec![
+            matrix(3, 5, 1),
+            matrix(9, 3, 11),
+            matrix(5, 4, 21),
+            matrix(9, 2, 31),
+            matrix(1, 7, 41),
+        ];
+        let dimensions = matrices.iter().map(Matrix::dimensions).collect();
+        let canonical = MerkleTree::<BabyBear, BabyBear, _, 2, DIGEST_ELEMS>::new::<
+            BabyBear,
+            BabyBear,
+            TestHasher,
+            TestCompress,
+        >(&TestHasher, &TestCompress, matrices.clone());
+
+        let mut builder = IncrementalMerkleTreeBuilder::<
+            BabyBear,
+            BabyBear,
+            TestHasher,
+            TestCompress,
+            2,
+            DIGEST_ELEMS,
+        >::try_new(&TestHasher, &TestCompress, dimensions)
+        .expect("valid dimensions");
+        for matrix in &matrices {
+            let width = matrix.width();
+            for start in (0..width).step_by(2) {
+                let end = (start + 2).min(width);
+                builder
+                    .try_absorb_next_columns(start, &columns(matrix, start, end))
+                    .expect("valid column block");
+            }
+        }
+        let streamed = builder.try_finish().expect("complete stream");
+
+        assert_eq!(streamed.digest_layers, canonical.digest_layers);
+    }
+
+    #[test]
+    fn column_blocks_must_arrive_contiguously_and_complete() {
+        let first = matrix(4, 4, 1);
+        let second = matrix(4, 2, 9);
+        let dimensions = vec![first.dimensions(), second.dimensions()];
+        let mut builder = IncrementalMerkleTreeBuilder::<
+            BabyBear,
+            BabyBear,
+            TestHasher,
+            TestCompress,
+            2,
+            DIGEST_ELEMS,
+        >::try_new(&TestHasher, &TestCompress, dimensions)
+        .expect("valid dimensions");
+        builder
+            .try_absorb_columns_at(0, 0, &columns(&first, 0, 2))
+            .expect("first block");
+
+        // Another matrix of the same height while the first is open.
+        assert!(builder.try_absorb_columns_at(1, 0, &second).is_err());
+        // A gap, a repeated block, and a block past the last column.
+        assert!(
+            builder
+                .try_absorb_columns_at(0, 3, &columns(&first, 3, 4))
+                .is_err()
+        );
+        assert!(
+            builder
+                .try_absorb_columns_at(0, 0, &columns(&first, 0, 2))
+                .is_err()
+        );
+        assert!(
+            builder
+                .try_absorb_columns_at(0, 2, &columns(&matrix(4, 3, 5), 0, 3))
+                .is_err()
+        );
+        // An unfinished matrix cannot be finished.
+        builder
+            .try_absorb_columns_at(0, 2, &columns(&first, 2, 4))
+            .expect("closing block");
+        builder.try_absorb_matrix_at(1, &second).expect("second");
+        builder.try_finish().expect("complete stream");
     }
 
     #[test]

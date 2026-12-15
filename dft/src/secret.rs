@@ -14,6 +14,8 @@ use p3_maybe_rayon::prelude::*;
 use p3_util::{log2_strict_usize, reverse_bits_len};
 use thiserror::Error;
 
+use crate::util::coset_shift_cols;
+
 /// Queried rows evaluated together in one pass over the retained
 /// coefficients, so each coefficient row is read once per block of rows
 /// rather than once per row.
@@ -90,6 +92,58 @@ where
         added_bits: usize,
         shift: F,
     ) -> Result<ZeroizingRowMajorMatrix<F>, SecretDftError>;
+
+    /// Replace evaluations over the subgroup with the compact, natural-order
+    /// coefficients of the polynomial over the coset `shift * K`, exactly as
+    /// [`Self::coset_lde_batch_secret_with_coefficients`] retains them, without
+    /// building the LDE.
+    fn coset_coefficients_secret(
+        &self,
+        matrix: &mut ZeroizingRowMajorMatrix<F>,
+        shift: F,
+    ) -> Result<(), SecretDftError> {
+        self.idft_batch_secret(matrix)?;
+        coset_shift_cols(matrix, shift);
+        Ok(())
+    }
+
+    /// Rebuild columns `columns` of the bit-reversed LDE committed by the PCS
+    /// from its retained natural-order, coset-adjusted coefficients.
+    ///
+    /// Columns transform independently, so the result equals those columns
+    /// of [`Self::recompute_coset_lde_secret`] while the transient allocation
+    /// is bounded by the block.
+    fn recompute_coset_lde_columns_secret(
+        &self,
+        coefficients: &ZeroizingRowMajorMatrix<F>,
+        columns: core::ops::Range<usize>,
+        added_bits: usize,
+    ) -> Result<ZeroizingRowMajorMatrix<F>, SecretDftError> {
+        let width = coefficients.width;
+        if width == 0
+            || columns.is_empty()
+            || columns.end > width
+            || !coefficients.values.len().is_multiple_of(width)
+        {
+            return Err(SecretDftError::InvalidShape);
+        }
+        let block_width = columns.len();
+        let block_len = (coefficients.values.len() / width)
+            .checked_mul(block_width)
+            .ok_or(SecretDftError::SizeOverflow)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(block_len)
+            .map_err(|_| SecretDftError::AllocationFailed)?;
+        for row in coefficients.values.chunks_exact(width) {
+            values.extend_from_slice(
+                row.get(columns.clone())
+                    .ok_or(SecretDftError::InvalidShape)?,
+            );
+        }
+        let block = ZeroizingRowMajorMatrix::new(RowMajorMatrix::new(values, block_width));
+        self.recompute_coset_lde_secret(&block, added_bits)
+    }
 
     /// Rebuild the complete bit-reversed LDE committed by the PCS from its
     /// retained natural-order, coset-adjusted coefficients.

@@ -139,6 +139,64 @@ where
         result
     }
 
+    /// Absorb columns `column_offset..column_offset + block.width()` of the
+    /// next matrix. Its salt is absorbed after its last column, so every row
+    /// hashes the row followed by its salt, as when the matrix is absorbed
+    /// whole.
+    pub fn try_absorb_columns<M>(
+        &mut self,
+        mut block: SecretProverData<M>,
+        column_offset: usize,
+    ) -> Result<(), MerkleTreeError>
+    where
+        M: Matrix<F> + zeroize::Zeroize,
+    {
+        let result = self.try_absorb_columns_inner(&*block, column_offset);
+        zeroize::Zeroize::zeroize(&mut block);
+        result
+    }
+
+    fn try_absorb_columns_inner<M>(
+        &mut self,
+        block: &M,
+        column_offset: usize,
+    ) -> Result<(), MerkleTreeError>
+    where
+        M: Matrix<F>,
+    {
+        let matrix_index = self.next_matrix;
+        let width = self
+            .dimensions
+            .get(matrix_index)
+            .ok_or(MerkleTreeError::StreamedMatrixCountMismatch {
+                expected: self.dimensions.len(),
+                got: matrix_index
+                    .checked_add(1)
+                    .ok_or(MerkleTreeError::TreeGeometryOverflow)?,
+            })?
+            .width;
+        let column_end = column_offset
+            .checked_add(block.width())
+            .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
+        if column_end > width {
+            return Err(MerkleTreeError::MalformedAuthenticationData);
+        }
+        self.tree
+            .try_absorb_columns_at(matrix_index, column_offset, &BorrowedMatrix(block))?;
+        if column_end == width {
+            let salt = self
+                .salts
+                .get(matrix_index)
+                .ok_or(MerkleTreeError::MalformedAuthenticationData)?;
+            self.tree
+                .try_absorb_columns_at(matrix_index, width, &BorrowedMatrix(&**salt))?;
+            self.next_matrix = matrix_index
+                .checked_add(1)
+                .ok_or(MerkleTreeError::TreeGeometryOverflow)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn try_absorb_matrix_at<M>(
         &mut self,
         matrix_index: usize,
@@ -237,6 +295,14 @@ where
 
     fn absorb(&mut self, matrix: SecretProverData<M>) -> Result<(), Self::Error> {
         self.try_absorb_matrix(matrix)
+    }
+
+    fn absorb_columns(
+        &mut self,
+        block: SecretProverData<M>,
+        column_offset: usize,
+    ) -> Result<(), Self::Error> {
+        self.try_absorb_columns(block, column_offset)
     }
 
     fn finish(
@@ -1661,6 +1727,48 @@ mod tests {
             .commit_detached_secret(vec![p3_commit::SecretProverData::new(next_matrix)])
             .expect("next streamed commitment");
         assert_eq!(streamed_next.commitment, batch_next.commitment);
+    }
+
+    #[cfg(feature = "secret-memory")]
+    #[test]
+    fn incremental_hiding_column_blocks_match_detached_commit() {
+        let batch_mmcs = incremental_mmcs();
+        let streamed_mmcs = incremental_mmcs();
+        let matrices = [
+            RowMajorMatrix::new((101_u32..=104).map(F::from_u32).collect_vec(), 1),
+            RowMajorMatrix::new((1_u32..=16).map(F::from_u32).collect_vec(), 2),
+            RowMajorMatrix::new((201_u32..=206).map(F::from_u32).collect_vec(), 3),
+        ];
+        let dimensions = matrices.iter().map(Matrix::dimensions).collect_vec();
+        let batch = batch_mmcs
+            .commit_detached_secret(
+                matrices
+                    .iter()
+                    .map(|matrix| p3_commit::SecretProverData::new(matrix.clone()))
+                    .collect(),
+            )
+            .expect("valid detached hiding commitment");
+
+        let mut streamed = streamed_mmcs
+            .try_begin_incremental_secret_commitment(dimensions.clone())
+            .expect("valid incremental hiding plan");
+        for matrix in &matrices {
+            for column in 0..matrix.width() {
+                let mut block = matrix.row_slices().map(|row| row[column]).collect_vec();
+                streamed
+                    .try_absorb_columns(
+                        ZeroizingMatrix::new(RowMajorMatrixViewMut::new(&mut block, 1)),
+                        column,
+                    )
+                    .expect("valid column block");
+                assert!(block.iter().all(|value| *value == F::ZERO));
+            }
+        }
+        let streamed = streamed
+            .try_finish::<RowMajorMatrix<F>>()
+            .expect("complete incremental hiding commitment");
+        assert_eq!(streamed.commitment, batch.commitment);
+        assert_eq!(streamed.authentication_data.dimensions(), dimensions);
     }
 
     #[cfg(feature = "secret-memory")]

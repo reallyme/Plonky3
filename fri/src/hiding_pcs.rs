@@ -664,22 +664,34 @@ where
             }
             matrix.width = randomized_width;
             let shift = Val::GENERATOR / domain.shift();
-            let matrix_coefficients = self
-                .inner
+            // The matrix becomes its retained coefficients; its extension is
+            // then built and absorbed one block of columns at a time.
+            self.inner
                 .dft
-                .coset_lde_batch_secret_with_coefficients(
-                    &mut matrix,
-                    self.inner.fri.log_blowup,
-                    shift,
-                )
+                .coset_coefficients_secret(&mut matrix, shift)
                 .map_err(|error| {
                     SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(error))
                 })?;
-            reverse_matrix_index_bits(&mut matrix);
-            lde_stream.absorb(matrix).map_err(|error| {
-                SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Mmcs(error))
-            })?;
-            coefficients.push(matrix_coefficients);
+            for start in (0..randomized_width).step_by(crate::two_adic_pcs::LDE_COLUMN_BLOCK) {
+                let end = start
+                    .saturating_add(crate::two_adic_pcs::LDE_COLUMN_BLOCK)
+                    .min(randomized_width);
+                let block = self
+                    .inner
+                    .dft
+                    .recompute_coset_lde_columns_secret(
+                        &matrix,
+                        start..end,
+                        self.inner.fri.log_blowup,
+                    )
+                    .map_err(|error| {
+                        SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Dft(error))
+                    })?;
+                lde_stream.absorb_columns(block, start).map_err(|error| {
+                    SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Mmcs(error))
+                })?;
+            }
+            coefficients.push(matrix);
         }
         let detached = lde_stream.finish().map_err(|error| {
             SecretHidingFriCommitError::Inner(crate::SecretFriCommitError::Mmcs(error))
@@ -2695,7 +2707,8 @@ mod tests {
             &retained_pcs,
             32,
         );
-        let matrices = [2, 3].map(|width| {
+        // The widest matrix spans several column blocks and a partial one.
+        let matrices = [2, 3, 2 * crate::two_adic_pcs::LDE_COLUMN_BLOCK + 9].map(|width| {
             let value_count = 16_usize
                 .checked_mul(width)
                 .expect("fixed test dimensions must fit");

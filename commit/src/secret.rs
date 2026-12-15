@@ -398,6 +398,20 @@ where
     /// Absorb the next matrix and erase its owner on every return path.
     fn absorb(&mut self, matrix: SecretProverData<M>) -> Result<(), Self::Error>;
 
+    /// Absorb columns `column_offset..column_offset + block.width()` of the
+    /// next matrix and erase the block's owner on every return path.
+    ///
+    /// A matrix may arrive as consecutive column blocks instead of whole, so
+    /// that only one block of its rows needs to exist at a time. The
+    /// commitment equals absorbing the whole matrix. Blocks of a matrix must
+    /// start where the previous one ended; the matrix is complete once its
+    /// last column has been absorbed.
+    fn absorb_columns(
+        &mut self,
+        block: SecretProverData<M>,
+        column_offset: usize,
+    ) -> Result<(), Self::Error>;
+
     /// Finish after every predeclared matrix has been absorbed.
     fn finish(
         self,
