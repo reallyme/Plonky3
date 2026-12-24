@@ -39,7 +39,6 @@ use p3_matrix::secret::SecretMatrixError;
 use p3_matrix::util::reverse_matrix_index_bits;
 use p3_util::log2_strict_usize;
 use rand::distr::{Distribution, StandardUniform};
-use rand::rngs::StdRng;
 use rand::{CryptoRng, RngExt, SeedableRng};
 use spin::Mutex;
 use tracing::info_span;
@@ -153,7 +152,7 @@ pub enum SecretHidingFriOpenError {
 ///
 /// Both commitment schemes must be hiding, or zero-knowledge is lost.
 ///
-/// Each call that draws masks seeds a private [`StdRng`] from the caller-supplied `R`, then draws every mask from it.
+/// Each call that draws masks seeds a private `R` from the caller-supplied one, then draws every mask from it.
 ///
 /// The shared generator is locked only for that seed, so the parallel work runs without the lock.
 ///
@@ -163,17 +162,23 @@ pub enum SecretHidingFriOpenError {
 ///
 /// A caller who seeds `R` from a predictable source lets an observer reproduce the stream and strip the masks.
 ///
+/// The private generator's state also reproduces the masks, and it is dropped with `R`'s own drop behavior.
+///
+/// A caller who needs the masks erased from memory must choose an `R` that implements `ZeroizeOnDrop`.
+///
 /// # Hiding requires a large enough trace relative to the query budget
 ///
 /// [`Self::commit`] masks each committed column with `N` uniform base-field values, where `N`
 /// is the trace height. The commitment and opening entry points enforce the conservative budget
 ///
 /// ```text
-/// N >= 2 * (num_queries + Challenge::DIMENSION * number_of_opening_points)
+/// N >= max_arity * (num_queries + Challenge::DIMENSION * number_of_opening_points)
 /// ```
 ///
 /// following the Lagrange quotient masking bound in Section 4.2 of
-/// <https://eprint.iacr.org/2024/1037>. This counts every supplied point, including translated or
+/// <https://eprint.iacr.org/2024/1037>, whose factor of two is kept for binary folding and grows
+/// with the largest folding arity, since one query opens a whole fiber of the first fold. This
+/// counts every supplied point, including translated or
 /// repeated points, conservatively. Commitments reserve at least one opening point; opening and
 /// verification check the actual number. Public preprocessing uses the same size bound because
 /// the generic verifier does not receive a trusted preprocessing index.
@@ -283,7 +288,14 @@ where
         extension_degree
             .checked_mul(num_points.max(1))?
             .checked_add(self.inner.fri.num_queries)?
-            .checked_mul(2)
+            .checked_mul(self.disclosures_per_query()?)
+    }
+
+    /// Evaluations one FRI query can disclose: a whole fiber of the widest fold, never fewer
+    /// than the two of a binary fold.
+    fn disclosures_per_query(&self) -> Option<usize> {
+        let shift = u32::try_from(self.inner.fri.max_log_arity).ok()?;
+        Some(1usize.checked_shl(shift)?.max(2))
     }
 
     fn check_hiding_budget(
@@ -410,7 +422,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val>,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     type Domain = TwoAdicMultiplicativeCoset<Val>;
     type Commitment = InputMmcs::Commitment;
@@ -443,7 +455,7 @@ where
         //
         // Why: a waiting rayon worker may run a queued call on this same PCS.
         // That call would spin forever on a lock its own thread still holds.
-        let mut rng = StdRng::from_rng(&mut *self.rng.lock());
+        let mut rng = R::from_rng(&mut *self.rng.lock());
         let randomized_evaluations: Vec<(Self::Domain, RowMajorMatrix<Val>)> =
             info_span!("randomize polys").in_scope(|| {
                 evaluations
@@ -509,7 +521,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val>,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     type SecretData = HidingFriPcsProverData<
         SecretProverData<
@@ -549,7 +561,7 @@ where
         // then keep all witness-derived mask generation on the private stream.
         // This preserves commitment parity while releasing the shared lock
         // before the guarded DFT and MMCS work begins.
-        let mut rng = StdRng::from_rng(&mut *self.rng.lock());
+        let mut rng = R::from_rng(&mut *self.rng.lock());
         for (domain, mut matrix) in evaluations {
             let matrix_width = matrix.width();
             let original_height = matrix.height();
@@ -609,7 +621,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val>,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     fn commit_detached_secret(
         &self,
@@ -647,7 +659,7 @@ where
         // Mirror the ordinary hiding PCS by deriving one private mask stream
         // for the complete batch. The shared generator is not held while DFTs
         // or commitment construction run.
-        let mut rng = StdRng::from_rng(&mut *self.rng.lock());
+        let mut rng = R::from_rng(&mut *self.rng.lock());
         for (domain, mut matrix) in evaluations {
             let matrix_width = matrix.width();
             let original_height = matrix.height();
@@ -736,7 +748,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val> + zeroize::Zeroize,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     type SecretOpenError = SecretHidingFriOpenError;
 
@@ -776,7 +788,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val> + zeroize::Zeroize,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     fn open_secret_with_public_preprocessing(
         &self,
@@ -963,7 +975,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val>,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     fn commit_quotient_secret(
         &self,
@@ -1284,7 +1296,7 @@ where
 
                 // One private stream per quotient instance matches the
                 // ordinary `get_quotient_ldes` transition exactly.
-                let mut rng = StdRng::from_rng(&mut *self.rng.lock());
+                let mut rng = R::from_rng(&mut *self.rng.lock());
                 for chunk in &mut chunks {
                     chunk.try_widen_with_random_cols(self.num_random_codewords, &mut rng)?;
                 }
@@ -1637,7 +1649,7 @@ where
 
                 // One private stream per quotient instance matches the
                 // ordinary `get_quotient_ldes` transition exactly.
-                let mut rng = StdRng::from_rng(&mut *self.rng.lock());
+                let mut rng = R::from_rng(&mut *self.rng.lock());
                 for chunk in &mut chunks {
                     chunk.try_widen_with_random_cols(self.num_random_codewords, &mut rng)?;
                 }
@@ -1874,7 +1886,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val>,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     type SecretEvaluationError = SecretHidingFriEvaluationError<crate::SecretFriEvaluationError>;
 
@@ -1972,7 +1984,7 @@ where
     Challenge: TwoAdicField + ExtensionField<Val>,
     Challenger:
         FieldChallenger<Val> + CanObserve<FriMmcs::Commitment> + GrindingChallenger<Witness = Val>,
-    R: CryptoRng + Send + Sync,
+    R: CryptoRng + SeedableRng + Send + Sync,
 {
     type EvaluationsOnDomain<'a> =
         HorizontallyTruncated<Val, RowIndexMappedView<BitReversalPerm, RowMajorMatrixCow<'a, Val>>>;
@@ -2184,7 +2196,7 @@ where
         // Why: this runs inside the batch prover's parallel loop over AIR instances.
         // A waiting rayon worker may run another instance's call on this same PCS.
         // That call would spin forever on a lock its own thread still holds.
-        let mut rng = StdRng::from_rng(&mut *self.rng.lock());
+        let mut rng = R::from_rng(&mut *self.rng.lock());
         let randomized_evaluations: Vec<RowMajorMatrix<Val>> = evaluations
             .into_iter()
             .map(|mat| mat.with_random_cols(self.num_random_codewords, &mut rng))
@@ -4685,6 +4697,31 @@ mod tests {
     }
 
     #[test]
+    fn hiding_budget_grows_with_the_folding_arity() {
+        let extension_degree = <Challenge as p3_field::BasedVectorSpace<Val>>::DIMENSION;
+        let (mut pcs, _, _, challenger) = make_fixture();
+        pcs.inner.fri.num_queries = 4;
+        for (max_log_arity, budget) in [(1, 16), (2, 32), (3, 64)] {
+            pcs.inner.fri.max_log_arity = max_log_arity;
+            assert_eq!(pcs.hiding_budget(extension_degree, 1), Some(budget));
+        }
+        pcs.inner.fri.max_log_arity = usize::BITS as usize;
+        assert_eq!(pcs.hiding_budget(extension_degree, 1), None);
+
+        // A trace that covers binary folding is refused at arity four.
+        pcs.inner.fri.max_log_arity = 1;
+        let (claims, proof, mut transcript) = unchecked_proof(&pcs, 16, 1, challenger);
+        pcs.inner.fri.max_log_arity = 2;
+        assert!(matches!(
+            run_verify(&pcs, claims, &proof, &mut transcript),
+            Err(FriError::HidingBudgetExceeded {
+                mask_height: 16,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn verifier_rejects_overflowing_hiding_budget() {
         let (mut pcs, claims, proof, mut challenger) = make_fixture();
         pcs.inner.fri.num_queries = usize::MAX;
@@ -5073,6 +5110,17 @@ mod tests {
     }
 
     impl TryCryptoRng for CountingRng {}
+
+    impl SeedableRng for CountingRng {
+        type Seed = <StdRng as SeedableRng>::Seed;
+
+        fn from_seed(seed: Self::Seed) -> Self {
+            Self {
+                inner: StdRng::from_seed(seed),
+                draws: Arc::default(),
+            }
+        }
+    }
 
     type ProbedPcs = HidingFriPcs<Val, ProbedDft, ValMmcs, ChallengeMmcs, CountingRng>;
 
